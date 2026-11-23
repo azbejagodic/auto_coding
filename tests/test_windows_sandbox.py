@@ -36,6 +36,9 @@ def scoped_policy(policy):
 class ControllerIntegrationTests(unittest.TestCase):
     def setUp(self):
         fixtures.FinalVerificationTests.setUp(self)
+        compatibility=patch.object(sandbox.trusted_sandbox_management,'check_compatibility',return_value={})
+        compatibility.start()
+        self.addCleanup(compatibility.stop)
         self.document['final_verification'] = scoped_policy(POLICY)
         self.write_plan()
     advance = fixtures.FinalVerificationTests.advance
@@ -47,6 +50,15 @@ class ControllerIntegrationTests(unittest.TestCase):
 
     def selected(self):
         return patch.dict(os.environ, {sandbox.BACKEND_ENV: 'windows-sandbox'})
+
+    def test_incompatible_caller_stops_before_any_agent_or_sandbox(self):
+        fake=Executor()
+        with self.selected(),patch.object(sandbox.trusted_sandbox_management,'check_compatibility',
+                side_effect=ValueError('unsupported caller Job')),patch.object(sandbox,'run_session') as launch:
+            with self.assertRaisesRegex(runner.PilotError,'before coding'):
+                self.run_fake(fake)
+        self.assertEqual(fake.calls,[])
+        launch.assert_not_called()
 
     def test_automatic_final_only_invocation_uses_approved_checkpoint_and_policy(self):
         observed = []

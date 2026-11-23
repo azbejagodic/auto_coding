@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -67,10 +68,26 @@ def authenticated_broker(value, package):
 def management_creation_flags(in_job, ancestor_flags):
     flags = 0x00000004 | 0x08000000  # suspended, hidden
     if in_job:
+        if ancestor_flags & 0x00001000:
+            return flags  # Silent breakaway needs no explicit creation flag here.
         if not ancestor_flags & 0x00000800:
             raise ValueError('Caller Job does not authorize sealed management separation')
         flags |= 0x01000000  # sealed root only; immediately assigned before resume
     return flags
+
+
+def check_compatibility(repo, logs, policy):
+    """Check the authenticated CLI's Job assignment before coding, without running it."""
+    if sys.platform != 'win32':
+        raise ValueError('Windows Sandbox management requires Windows')
+    from auto_coding.windows_management_job import query_caller_job_policy
+    query_caller_job_policy()
+    with tempfile.TemporaryDirectory(prefix='sandbox-startup-', dir=logs) as scratch:
+        root = Path(scratch) / ('windows-sandbox-' + uuid.uuid4().hex)
+        root.mkdir()
+        request = {'runId': str(uuid.uuid4()), 'sandboxId': str(uuid.uuid4()), 'policy': policy}
+        manager = ManagementSession(root, request, repo)
+        manager._execute('preflight', [manager.cli, 'list', '--raw'], 30, assignment_only=True)
 
 
 class ManagementSession:
@@ -195,7 +212,9 @@ class ManagementSession:
             return
         raise ValueError('Command is outside the sealed Sandbox-management protocol')
 
-    def _execute(self, label, argv, timeout):
+    def _execute(self, label, argv, timeout, *, assignment_only=False):
+        if assignment_only and label != 'preflight':
+            raise ValueError('Startup probe requires the fixed inventory command')
         self._authorize_execution(label, argv, timeout)
         argv = list(argv)  # Own the validated arguments; callers cannot mutate them during launch.
         from auto_coding.windows_management_job import ManagementJob
@@ -206,6 +225,8 @@ class ManagementSession:
         excessive = threading.Event(); errors = []; lock = threading.Lock(); started = time.monotonic()
         record = {'argv':argv, 'timeoutSeconds':timeout, 'descendantTracking':True,
                   'breakawayAllowed':False, 'persistentPolicy':'authenticated-package-broker-only'}
+        if assignment_only:
+            record['assignmentOnly'] = True
         def drain(stream, buffer):
             try:
                 while True:
@@ -223,9 +244,16 @@ class ManagementSession:
             if label == 'runner':
                 self.runner_started = True
             launch_attempted = True
+            output_target = subprocess.DEVNULL if assignment_only else subprocess.PIPE
             process = subprocess.Popen(argv, cwd=str(self.scripts), env=self.environment,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
+                stdin=subprocess.DEVNULL, stdout=output_target, stderr=output_target, shell=False,
                 creationflags=flags)
+            if assignment_only:
+                job.assign_suspended(process)
+                process.kill()
+                process.wait(timeout=5)
+                record.update(completed=True, rootExitCode=process.returncode, cleanupConfirmed=True)
+                return
             job.assign_and_resume(process)
             for stream, buffer in zip((process.stdout,process.stderr),buffers):
                 reader = threading.Thread(target=drain,args=(stream,buffer),daemon=True);reader.start();readers.append(reader)
@@ -250,6 +278,9 @@ class ManagementSession:
                 for reader in readers: reader.join(timeout=1)
                 clean = clean and all(not reader.is_alive() for reader in readers)
             record.update(completed=False,completeOutput=False,cleanupConfirmed=clean,error=str(exc))
+            if assignment_only and not clean:
+                from auto_coding.github_workspace import mark_process_uncertain
+                mark_process_uncertain()
             exc.cleanup_confirmed=clean
             exc.process_started=True if process is not None else False if clean else None
             exc.output_incomplete=True
@@ -257,7 +288,11 @@ class ManagementSession:
         finally:
             record['seconds']=time.monotonic()-started
             record['ancestorJobFlags']=getattr(job,'ancestor_flags',None)
-            record['sealedRootSeparatedFromAncestor']=bool(getattr(job,'ancestor_flags',0) & 0x00000800)
+            record['separationMode']=getattr(job,'separation_mode',None)
+            record['separationQuerySucceeded']=getattr(job,'separation_query_succeeded',None)
+            record['preAssignmentJobMembership']=getattr(job,'pre_assignment_job_membership',None)
+            record['sealedRootSeparatedFromAncestor']=getattr(job,'separation_verified',False)
+            record['managementJobAssigned']=getattr(job,'assigned',False)
             record['observedProcesses']=list(job.processes.values())
             for suffix,buffer in zip(('stdout','stderr'),buffers):
                 Path(str(prefix)+'.'+suffix+'.log').write_bytes(bytes(buffer))

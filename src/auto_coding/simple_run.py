@@ -2440,6 +2440,11 @@ def _run(plan: Path, repo: Path, logs: Path, *, create_repo=False, resume=False,
         save_json(manifest_path, manifest)
         state["status"] = "running"
         save_json(state_path, state)
+    if state.get('final_test_backend') == 'windows-sandbox':
+        try:
+            windows_sandbox.trusted_sandbox_management.check_compatibility(repo, logs, state['final_verification'])
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            raise PilotError(f'Windows Sandbox startup compatibility failed before coding: {exc}') from exc
     if not state.get("pending_review") and not publish_approved(repo, state, state_path, events):
         return 1
     events.emit("controller", "plan_validated", "success", metadata={"task_count": len(tasks), "plan_sha256": plan_sha})

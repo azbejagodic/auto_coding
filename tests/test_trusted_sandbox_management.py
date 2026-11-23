@@ -200,6 +200,44 @@ class ManagementPolicyTests(unittest.TestCase):
             self.assertEqual(value._execute('preflight',argv,30).returncode,0)
         self.assertEqual(spawn.call_args.args[0],[value.cli,'list','--raw'])
 
+    def test_early_probe_checks_only_suspended_authenticated_cli_and_confirms_exit(self):
+        child = unittest.mock.Mock(returncode=1)
+        job = types.SimpleNamespace(processes={}, creation_flags=lambda: 0x08000004,
+            assign_suspended=unittest.mock.Mock(), assign_and_resume=unittest.mock.Mock(), close=lambda: None)
+        module = types.SimpleNamespace(ManagementJob=lambda package: job,
+                                       query_caller_job_policy=unittest.mock.Mock())
+        validator = subprocess.CompletedProcess([], 0, json.dumps(self.package), '')
+        with patch.object(management.sys, 'platform', 'win32'), \
+                patch.dict(os.environ, {'SYSTEMROOT': str(self.base / 'Windows')}), \
+                patch.dict('sys.modules', {'auto_coding.windows_management_job': module}), \
+                patch.object(management, 'bounded_run', return_value=validator), \
+                patch.object(management.subprocess, 'Popen', return_value=child) as spawn:
+            management.check_compatibility(self.repo, self.base, self.request['policy'])
+        self.assertEqual(spawn.call_args.args[0], [self.package['cli'], 'list', '--raw'])
+        self.assertEqual(spawn.call_args.kwargs['creationflags'], 0x08000004)
+        job.assign_suspended.assert_called_once_with(child)
+        job.assign_and_resume.assert_not_called()
+        child.kill.assert_called_once()
+        child.wait.assert_called_once_with(timeout=5)
+        self.assertEqual(list(self.base.glob('sandbox-startup-*')), [])
+
+    def test_early_probe_rejects_failed_assignment_and_records_uncertain_cleanup(self):
+        value = self.session()
+        child = unittest.mock.Mock()
+        job = types.SimpleNamespace(processes={}, creation_flags=lambda: 0x08000004,
+            assign_suspended=unittest.mock.Mock(side_effect=OSError('Windows process ownership failed')),
+            assign_and_resume=unittest.mock.Mock(), cancel_transients=unittest.mock.Mock(return_value=False),
+            close=lambda: None)
+        module = types.SimpleNamespace(ManagementJob=lambda package: job)
+        with patch.dict('sys.modules', {'auto_coding.windows_management_job': module}), \
+                patch.object(management.subprocess, 'Popen', return_value=child), \
+                patch('auto_coding.github_workspace.mark_process_uncertain') as mark:
+            with self.assertRaisesRegex(OSError, 'Windows process ownership failed'):
+                value._execute('preflight', [value.cli, 'list', '--raw'], 30, assignment_only=True)
+        job.assign_and_resume.assert_not_called()
+        job.cancel_transients.assert_called_once_with(child)
+        mark.assert_called_once()
+
 
 class ManagementLifecycleTests(unittest.TestCase):
     def test_real_powershell_pinned_cli_does_not_depend_on_path_alias(self):
@@ -323,11 +361,73 @@ class ManagementLifecycleTests(unittest.TestCase):
         self.assertIn('0x00002000',original)
 
     def test_untrusted_caller_job_cannot_access_management_separation(self):
-        for flags in (0,0x2000,0x1000):
+        for flags in (0,0x2000):
             with self.subTest(flags=flags),self.assertRaises(ValueError):
                 management.management_creation_flags(True,flags)
         self.assertFalse(management.management_creation_flags(False,0)&0x01000000)
         self.assertTrue(management.management_creation_flags(True,0x2800)&0x01000000)
+        for flags in (0x1000,0x3000,0x3800):
+            value=management.management_creation_flags(True,flags)
+            self.assertFalse(value&0x01000000)
+            self.assertTrue(value&0x00000004)
+
+    def test_failed_native_queries_reject_without_creating_job(self):
+        if os.name!='nt':return
+        from auto_coding import windows_management_job as native
+        with patch.object(native._kernel,'IsProcessInJob',return_value=False):
+            with self.assertRaises(OSError):native.query_caller_job_policy()
+        def inside(process,job,value):value._obj.value=True;return True
+        with patch.object(native._kernel,'IsProcessInJob',side_effect=inside), \
+                patch.object(native._kernel,'QueryInformationJobObject',return_value=False):
+            with self.assertRaises(OSError):native.query_caller_job_policy()
+
+    def test_query_failure_kills_only_suspended_child(self):
+        if os.name!='nt':return
+        from auto_coding import windows_management_job as native
+        child=unittest.mock.Mock(_handle=123)
+        job=native.ManagementJob.__new__(native.ManagementJob)
+        job.separation_verified=True
+        with patch.object(native._kernel,'IsProcessInJob',return_value=False), \
+                patch.object(native.WindowsJob,'assign_and_resume') as resume:
+            with self.assertRaisesRegex(OSError,'membership query failed'):job.assign_and_resume(child)
+        self.assertFalse(job.separation_verified)
+        resume.assert_not_called();child.kill.assert_called_once();child.wait.assert_called_once_with(timeout=5)
+
+    def test_membership_is_recorded_before_job_assignment_and_resume(self):
+        if os.name!='nt':return
+        from auto_coding import windows_management_job as native
+        for contained in (False, True):
+            with self.subTest(contained=contained):
+                def query(process,job,value):value._obj.value=contained;return True
+                child=unittest.mock.Mock(_handle=123)
+                job=native.ManagementJob.__new__(native.ManagementJob)
+                with patch.object(native._kernel,'IsProcessInJob',side_effect=query), \
+                        patch.object(native.WindowsJob,'assign_and_resume') as resume:
+                    job.assign_and_resume(child)
+                self.assertEqual(job.pre_assignment_job_membership, contained)
+                self.assertEqual(job.separation_verified, not contained)
+                resume.assert_called_once_with(child)
+                child.kill.assert_not_called()
+
+    def test_nested_job_requires_successful_native_assignment_in_startup_probe(self):
+        if os.name!='nt':return
+        from auto_coding import windows_management_job as native
+        def query(process,job,value):value._obj.value=True;return True
+        child=unittest.mock.Mock(_handle=123)
+        job=native.ManagementJob.__new__(native.ManagementJob)
+        job.handle=456
+        job.assigned=False
+        with patch.object(native._kernel,'IsProcessInJob',side_effect=query), \
+                patch.object(native._kernel,'AssignProcessToJobObject',side_effect=[False, True]) as assign, \
+                patch.object(native._kernel,'ResumeThread') as resume:
+            with self.assertRaises(OSError):
+                job.assign_suspended(child)
+            self.assertFalse(job.assigned)
+            job.assign_suspended(child)
+        self.assertTrue(job.assigned)
+        self.assertFalse(job.separation_verified)
+        self.assertEqual(assign.call_count, 2)
+        resume.assert_not_called()
 
     def test_actual_strict_windows_job_denies_the_management_creation_path(self):
         if os.name!='nt':

@@ -8,6 +8,7 @@ import ctypes
 from ctypes import wintypes
 from pathlib import Path
 import time
+import subprocess
 
 from auto_coding.windows_job import WindowsJob, _kernel, _ExtendedLimits, _error
 from auto_coding.trusted_sandbox_management import authenticated_broker, management_creation_flags
@@ -35,16 +36,58 @@ _kernel.TerminateProcess.restype = wintypes.BOOL
 _kernel.GetCurrentProcess.restype = wintypes.HANDLE
 
 
+def query_caller_job_policy():
+    contained = wintypes.BOOL()
+    if not _kernel.IsProcessInJob(_kernel.GetCurrentProcess(), None, ctypes.byref(contained)):
+        raise _error()
+    limits = _ExtendedLimits()
+    if contained.value and not _kernel.QueryInformationJobObject(None, 9, ctypes.byref(limits), ctypes.sizeof(limits), None):
+        raise _error()
+    flags = limits.BasicLimitInformation.LimitFlags
+    creation = management_creation_flags(bool(contained.value), flags)
+    return {'inJob': bool(contained.value), 'ancestorJobFlags': flags,
+            'creationFlags': creation,
+            'separationMode': 'none' if not contained.value else 'silent' if flags & 0x1000 else 'explicit'}
+
+
 class ManagementJob(WindowsJob):
     def creation_flags(self):
+        policy = query_caller_job_policy()
+        self.ancestor_flags = policy['ancestorJobFlags']
+        self.separation_mode = policy['separationMode']
+        return policy['creationFlags']
+
+    def _inspect_inherited_membership(self, process):
+        # A dedicated management Job can be nested inside an existing Job.
+        # The ancestor can still apply limits or terminate the CLI and broker.
+        self.separation_verified = False
         contained = wintypes.BOOL()
-        if not _kernel.IsProcessInJob(_kernel.GetCurrentProcess(), None, ctypes.byref(contained)):
+        queried = _kernel.IsProcessInJob(wintypes.HANDLE(process._handle), None, ctypes.byref(contained))
+        self.separation_query_succeeded = bool(queried)
+        self.pre_assignment_job_membership = bool(contained.value) if queried else None
+        if not queried:
+            raise OSError(ctypes.get_last_error(), 'Suspended management process Job membership query failed')
+        self.separation_verified = not contained.value
+
+    def assign_suspended(self, process):
+        """Perform the startup probe's real assignment without resuming the CLI."""
+        self._inspect_inherited_membership(process)
+        if not _kernel.AssignProcessToJobObject(self.handle, wintypes.HANDLE(process._handle)):
             raise _error()
-        limits = _ExtendedLimits()
-        if contained.value and not _kernel.QueryInformationJobObject(None, 9, ctypes.byref(limits), ctypes.sizeof(limits), None):
-            raise _error()
-        self.ancestor_flags = limits.BasicLimitInformation.LimitFlags
-        return management_creation_flags(bool(contained.value), self.ancestor_flags)
+        self.assigned = True
+
+    def assign_and_resume(self, process):
+        try:
+            self._inspect_inherited_membership(process)
+        except OSError as error:
+            try:
+                process.kill()  # Exact owned, never-resumed process handle only.
+                process.wait(timeout=5)
+                error.cleanup_confirmed = True
+            except (OSError, subprocess.TimeoutExpired):
+                error.cleanup_confirmed = False
+            raise
+        super().assign_and_resume(process)
 
     def __init__(self, package):
         super().__init__()
