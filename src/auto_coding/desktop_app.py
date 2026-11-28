@@ -81,9 +81,10 @@ nav{flex-shrink:0;display:flex;gap:8px;margin-bottom:14px}nav button{font-size:1
 <div class="controls"><select id="github-branch" aria-label="Feature branch"></select><button id="select-branch">Select branch</button><button id="new-branch">New branch</button><button id="fetch-github">Fetch branches</button></div>
 <div id="branch-form" hidden><label for="branch-name">New feature branch</label><input id="branch-name"><label for="branch-base">Remote base</label><select id="branch-base"></select><label id="branch-base-confirm-label" hidden><input id="branch-base-confirm" type="checkbox"> I confirm this alternate remote base instead of origin/main.</label><div class="controls"><button id="create-branch">Create branch</button><button id="cancel-branch">Cancel</button></div></div>
 <h2>Models &amp; reasoning</h2><button id="refresh-models">Refresh Codex models</button><p id="catalog-status" role="status"></p>
-<div class="model-grid"><div><label for="audit-model">Plan Audit model</label><select id="audit-model"></select><p>High (required for plan approval)</p></div><div></div>
+<div class="model-grid"><div><label for="audit-model">Plan Audit model</label><select id="audit-model"></select><label for="effort-audit">Plan Audit reasoning</label><select id="effort-audit" disabled><option value="high">high</option></select><p>High (required for plan approval)</p></div><div></div>
 <div><label for="model-a">Codex A implementer model</label><select id="model-a"></select><label for="effort-a">A reasoning effort</label><select id="effort-a"></select></div>
 <div><label for="model-b">Codex B reviewer model</label><select id="model-b"></select><label for="effort-b">B reasoning effort</label><select id="effort-b"></select></div></div>
+<button id="save-models">Save models</button><p id="model-preferences-status" role="status"></p>
 <h2>Audit goal &amp; retry budget</h2><label for="audit-goal">Audit goal</label><input id="audit-goal" maxlength="4000">
 <label for="attempts">Attempts per task (1–10)</label><input id="attempts" type="number" min="1" max="10" step="1" value="3" required aria-describedby="attempts-error"><p id="attempts-error" class="notice red" role="status" aria-live="polite"></p>
 <h2>Optional GitHub / previous run &amp; evidence</h2><label for="export-evidence">Saved evidence to include in Download Logs</label><select id="export-evidence"></select><div class="controls"><button id="include-evidence" disabled>Include selected file in log export</button></div>
@@ -113,12 +114,13 @@ function dirtyConfiguration() { configurationDirty = true; get('configuration-re
 function profile() { return {model_audit:get('audit-model').value, model_a:get('model-a').value,
   model_b:get('model-b').value, effort_a:get('effort-a').value, effort_b:get('effort-b').value,
   attempts:Number(get('attempts').value), goal:get('audit-goal').value}; }
+function preferences() { const p = profile(); return {model_audit:p.model_audit, effort_audit:'high', model_a:p.model_a, effort_a:p.effort_a, model_b:p.model_b, effort_b:p.effort_b}; }
 function modelEfforts(role, selected, restoring = false) {
   const model = (latest?.controller?.models || []).find(m => m.model === get('model-' + role).value);
   const list = get('effort-' + role); list.replaceChildren();
   (model?.efforts || []).forEach(e => { const option = el('option', e); option.value = e; list.append(option); });
-  if (restoring && selected && !model?.efforts.includes(selected)) {
-    const unavailable = el('option', 'Unavailable saved effort: ' + selected); unavailable.value = ''; list.append(unavailable); list.value = '';
+  if (restoring && (!selected || !model?.efforts.includes(selected))) {
+    const unavailable = el('option', selected ? 'Unavailable saved effort: ' + selected : 'Choose supported effort'); unavailable.value = ''; list.append(unavailable); list.value = '';
   } else list.value = model?.efforts.includes(selected) ? selected : model?.default || '';
 }
 let batchRendered = false;
@@ -131,12 +133,15 @@ function renderConfiguration(c) {
     }
     get('batch-status').textContent = c.batch.error || ('Saved batch: ' + c.batch.selected);
   }
-  const signature = JSON.stringify([c.models, c.configuration]);
+  const signature = JSON.stringify([c.models, c.configuration, c.model_preferences]);
   if (signature !== configurationSignature) {
-    const p = configurationDirty ? profile() : c.configuration || {};
+    const wasDirty = configurationDirty;
+    const savedModels = c.model_preferences ? Object.fromEntries(['model_audit','model_a','model_b','effort_a','effort_b'].map(key => [key, c.model_preferences[key] || ''])) : {};
+    const p = configurationDirty ? profile() : {...(c.configuration || {}), ...savedModels};
+    if (c.model_preferences && (!c.configuration || ['model_audit','model_a','model_b','effort_a','effort_b'].some(key => c.model_preferences[key] !== c.configuration[key]))) configurationDirty = true;
     ['audit','a','b'].forEach(role => {
       const list = get(role === 'audit' ? 'audit-model' : 'model-' + role);
-      const selected = p['model_' + role] || list.value;
+      const selected = p['model_' + role] || '';
       list.replaceChildren(); const placeholder = el('option', selected ? 'Review selection: ' + selected : 'Choose model'); placeholder.value = ''; list.append(placeholder);
       (c.models || []).filter(m => role !== 'audit' || m.efforts.includes('high')).forEach(m => {
         const option = el('option', m.displayName + ' (' + m.model + ')'); option.value = m.model; list.append(option);
@@ -144,13 +149,14 @@ function renderConfiguration(c) {
       list.value = (c.models || []).some(m => m.model === selected && (role !== 'audit' || m.efforts.includes('high'))) ? selected : '';
     });
     ['a','b'].forEach(role => modelEfforts(role, p['effort_' + role], true));
-    if (!configurationDirty && c.configuration) { get('attempts').value = String(p.attempts); get('audit-goal').value = p.goal; }
+    if (!wasDirty && c.configuration) { get('attempts').value = String(p.attempts); get('audit-goal').value = p.goal; }
     configurationSignature = signature;
   }
   get('configuration-readiness').textContent = configurationDirty ? 'Unsaved changes. Apply configuration before launching.' : c.configuration_reason || 'Configuration required.';
+  get('model-preferences-status').textContent = c.preferences_error || (c.model_preferences ? 'Saved model preferences; Apply configuration binds choices to this plan.' : 'Save models independently of Batch Save.');
   get('catalog-status').textContent = c.catalog_error || ((c.models || []).length ? 'Authenticated CLI capabilities. Availability is revalidated at launch.' : 'Choose checkout, then refresh models. No custom-ID fallback is supported.');
 }
-const controls = ['choose-batch-parent','batch-name','create-batch','choose-batch','save-batch','github-repo','connect-github','list-github','github-repositories','github-branch','select-branch','new-branch','fetch-github','branch-name','branch-base','branch-base-confirm','create-branch','cancel-branch','push-approved','browse-project','browse-plan','open-run','attempts','audit-model','audit-goal','auto-push','model-a','model-b','effort-a','effort-b','refresh-models','apply-configuration'];
+const controls = ['choose-batch-parent','batch-name','create-batch','choose-batch','save-batch','github-repo','connect-github','list-github','github-repositories','github-branch','select-branch','new-branch','fetch-github','branch-name','branch-base','branch-base-confirm','create-branch','cancel-branch','push-approved','browse-project','browse-plan','open-run','attempts','audit-model','audit-goal','auto-push','model-a','model-b','effort-a','effort-b','refresh-models','save-models','apply-configuration'];
 function validateAttempts() {
   const input = get('attempts'), value = input.value.trim(), number = Number(value);
   const valid = /^\d+$/.test(value) && Number.isInteger(number) && number >= 1 && number <= 10;
@@ -385,6 +391,7 @@ get('audit-goal').oninput = dirtyConfiguration;
   get('model-' + role).onchange = () => { modelEfforts(role); dirtyConfiguration(); };
   get('effort-' + role).onchange = dirtyConfiguration;
 });
+get('save-models').onclick = () => workspaceAction('save_model_preferences', [preferences()], 'save-models');
 get('refresh-models').onclick = () => workspaceAction('refresh_models', [], 'refresh-models');
 get('apply-configuration').onclick = async () => {
   if (!validateAttempts() || get('apply-configuration').disabled) return;
@@ -403,7 +410,7 @@ get('browse-plan').onclick = async () => {
 get('start').onclick = () => act(resumable() ? 'resume' : 'start');
 Object.entries({'browse-project':'select_repo','open-run':'open_run',stop:'stop_after_task','start-audit':'start_audit','download-audit':'download_audit','download-logs':'download_logs'}).forEach(([id,method]) => { get(id).onclick = () => act(method); });
 updateControls();
-window.addEventListener('pywebviewready', () => { ready = true; refresh(); });
+window.addEventListener('pywebviewready', async () => { ready = true; await window.pywebview.api.discover_models(); refresh(); });
 window.addEventListener('pagehide', () => { closed = true; });
 window.addEventListener('pageshow', () => { closed = false; refresh(false); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !closed) { updateElapsed(); refresh(false); } });
@@ -488,6 +495,8 @@ class Bridge:
                 else:
                     result = getattr(self._controller, "select_" + kind)(path)
                 self._selection_error = result.get("error")
+                if result.get("ok") and kind in {"repo", "run"} and hasattr(self._controller, "discover_models"):
+                    self._controller.discover_models()
                 return result
             except Exception as exc:
                 self._selection_error = str(exc)
@@ -563,6 +572,14 @@ class Bridge:
 
     def select_plan(self, path=None):
         return self._select("plan", path)
+
+    def discover_models(self):
+        with self._lock:
+            return self._controller.discover_models()
+
+    def save_model_preferences(self, preferences):
+        with self._lock:
+            return self._controller.save_model_preferences(preferences)
 
     def refresh_models(self):
         with self._lock:
@@ -641,7 +658,9 @@ class Bridge:
                     profile = self._controller.configuration
                     status.update(configuration_ready=configuration['ready'],
                                   configuration_reason=configuration['reason'], configuration=profile,
-                                  models=self._controller.catalog, catalog_error=self._controller.catalog_error)
+                                  models=self._controller.catalog, catalog_error=self._controller.catalog_error,
+                                  model_preferences=self._controller.model_preferences,
+                                  preferences_error=self._controller.preferences_error)
                     status['audit_ready'] &= configuration['ready']
                     status['start_ready'] &= configuration['ready']
                     audit_config = audit.get('configuration', {})
@@ -790,6 +809,7 @@ class Bridge:
                 if not isinstance(model, str) or not model.strip():
                     raise ValueError("Configure an explicit audit model supporting High reasoning first.")
                 self._configured(audit_model=model, goal=goal)
+                requested_profile = dict(self._controller.configuration) if getattr(self._controller, 'configuration', None) else None
                 paths = self._controller.selected_paths()
                 message = (f"Start one read-only plan audit?\nRepository: {paths['repo']}\nPlan: {paths['plan']}"
                            f"\nAudit model: {model}\nReasoning: High\nGoal: {goal}"
@@ -798,6 +818,8 @@ class Bridge:
                 if self._dialogs.confirm(message) is not True:
                     return {"ok": False, "cancelled": True, "error": "Audit launch cancelled."}
                 self._configured(audit_model=model, goal=goal)
+                if getattr(self._controller, 'configuration', None) != requested_profile:
+                    raise ValueError('Model configuration changed during confirmation. Review and confirm again.')
                 result = self._controller.start_audit(model=model, goal=goal)
                 if self._controller.logs is not None:
                     self._root = self._controller.logs

@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -114,17 +115,175 @@ class ConfigurationTests(unittest.TestCase):
         self.controller.configuration = None
         self.bridge = Bridge(controller=self.controller, dialogs=Mock())
 
+    def test_startup_discovery_is_async_without_refresh_or_live_coding(self):
+        entered, release = threading.Event(), threading.Event()
+        def discover(repo):
+            entered.set()
+            if not release.wait(3):
+                raise AssertionError('Discovery was not released')
+            return catalog_fixture()
+        self.catalog.side_effect = discover
+        self.controller.catalog = []
+        self.controller.repo = None  # Fresh desktop, no selected batch, repo or plan.
+        with patch('auto_coding.desktop_control.launch_runner') as launch:
+            try:
+                self.assertTrue(self.bridge.discover_models()['pending'])
+                self.assertFalse(self.controller._discovery_thread.daemon)
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(self.bridge.discover_models()['pending'])
+                self.assertEqual(self.catalog.call_count, 1)
+                self.assertEqual(self.controller.catalog, [])
+            finally:
+                release.set()
+                self.controller._discovery_thread.join(3)
+            self.assertFalse(self.controller._discovery_thread.is_alive())
+            self.assertEqual(self.controller.catalog, catalog_fixture())
+            launch.assert_not_called()
+
+    def test_startup_error_and_invalid_catalog_never_restore_fallback(self):
+        for response in (ValueError('Sign in'), [], [{'model': 'bad'}]):
+            with self.subTest(response=response):
+                self.catalog.side_effect = response if isinstance(response, Exception) else None
+                self.catalog.return_value = response
+                self.assertTrue(self.bridge.discover_models()['ok'])
+                self.controller._discovery_thread.join(3)
+                self.assertEqual(self.controller.catalog, [])
+                self.assertTrue(self.controller.catalog_error)
+                self.assertFalse(self.controller.configuration_status()['ready'])
+
+    def test_separate_model_save_without_plan_batch_or_authorization(self):
+        preferences = model_catalog.model_preferences(self.profile)
+        self.controller.plan = None
+        self.assertTrue(self.bridge.save_model_preferences(preferences)['ok'])
+        self.assertFalse(self.controller.settings_path.exists())
+        self.assertIsNone(self.controller.configuration)
+        saved = json.loads(self.controller.preferences_path.read_text())
+        self.assertEqual(saved, {'version': 1, 'preferences': preferences})
+        self.assertEqual(len(saved['preferences']), 6)
+        reopened = DesktopController(self.controller.runs_dir)
+        self.assertTrue(reopened.discover_models()['pending'])
+        reopened._discovery_thread.join(3)
+        self.assertFalse(reopened._discovery_thread.is_alive())
+        self.assertEqual(reopened.model_preferences, preferences)
+        self.assertIsNone(reopened.configuration)
+        self.assertIsNone(reopened.preferences_error)
+
+    def test_legacy_migration_reuses_choices_across_repository_and_plan_identity(self):
+        for effort in (None, 'high'):
+            with self.subTest(effort=effort):
+                self.controller.preferences_path.unlink(missing_ok=True)
+                legacy = dict(self.profile)
+                if effort is not None:
+                    legacy['effort_audit'] = effort
+                original = json.dumps({'identity': {'repo': 'another-checkout'}, 'profile': legacy}).encode()
+                self.controller.settings_path.parent.mkdir(parents=True, exist_ok=True)
+                self.controller.settings_path.write_bytes(original)
+                self.controller.load_configuration()
+                self.assertEqual(self.controller.model_preferences, model_catalog.model_preferences(legacy))
+                self.assertEqual(self.controller.model_preferences['effort_audit'], 'high')
+                self.assertTrue(self.controller.preferences_path.exists())
+                self.assertEqual(self.controller.settings_path.read_bytes(), original)
+                self.assertIsNone(self.controller.configuration)
+                self.assertIsNone(self.controller.preferences_error)
+
+    def test_legacy_invalid_efforts_and_models_report_error_without_migration(self):
+        for changes in ({'effort_audit': 'low'}, {'effort_audit': None},
+                        {'model_a': 'retired'}, {'effort_b': 'future_unavailable'}):
+            with self.subTest(changes=changes):
+                legacy = dict(self.profile, **changes)
+                original = json.dumps({'identity': {}, 'profile': legacy}).encode()
+                self.controller.settings_path.parent.mkdir(parents=True, exist_ok=True)
+                self.controller.settings_path.write_bytes(original)
+                self.controller.load_model_preferences()
+                self.assertFalse(self.controller.preferences_path.exists())
+                self.assertEqual(self.controller.model_preferences, model_catalog.model_preferences(legacy))
+                self.assertIn('Save models', self.controller.preferences_error)
+                self.assertEqual(self.controller.settings_path.read_bytes(), original)
+
+    def test_invalid_saved_preferences_are_visible_and_never_silently_replaced(self):
+        self.controller.preferences_path.parent.mkdir(parents=True)
+        for value in ({'version': 7, 'preferences': {}}, {'version': 1, 'preferences': dict(
+                model_catalog.model_preferences(self.profile), effort_a='removed')}):
+            original = json.dumps(value).encode()
+            self.controller.preferences_path.write_bytes(original)
+            self.controller.load_model_preferences()
+            self.assertIn('Review selections', self.controller.preferences_error)
+            self.assertEqual(self.controller.preferences_path.read_bytes(), original)
+
+    def test_model_save_cannot_change_active_or_uncertain_run_preferences(self):
+        preferences = model_catalog.model_preferences(self.profile)
+        self.assertTrue(self.bridge.save_model_preferences(preferences)['ok'])
+        before = self.controller.preferences_path.read_bytes()
+        for status in ({'active': True}, {'active': None, 'uncertain': True}):
+            self.controller.job_status.return_value = status
+            self.assertFalse(self.bridge.save_model_preferences(dict(preferences, effort_a='low'))['ok'])
+            self.assertEqual(self.controller.preferences_path.read_bytes(), before)
+            self.assertEqual(self.controller.model_preferences, preferences)
+
+    def test_six_preferences_are_atomic_on_failure_and_audit_high_is_enforced(self):
+        preferences = model_catalog.model_preferences(self.profile)
+        self.assertTrue(self.bridge.save_model_preferences(preferences)['ok'])
+        path = self.controller.preferences_path
+        original = path.read_bytes()
+        self.assertFalse(self.bridge.save_model_preferences(dict(preferences, effort_audit='low'))['ok'])
+        self.assertFalse(self.bridge.save_model_preferences({'model_a': 'fixture-a'})['ok'])
+        collision = path.with_name('model-preferences-collision.tmp')
+        collision.write_text('existing evidence')
+        with patch('auto_coding.desktop_settings.uuid.uuid4', return_value=Mock(hex='collision')):
+            self.assertFalse(self.bridge.save_model_preferences(dict(preferences, effort_a='low'))['ok'])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.controller.model_preferences, preferences)
+        self.assertEqual(collision.read_text(), 'existing evidence')
+
+    def test_migration_and_preference_edits_preserve_run_authorization_and_resume(self):
+        logs = self.root / 'original-run'
+        logs.mkdir()
+        original = dict(model_a='fixture-a', model_b='fixture-b', reasoning_a='medium', reasoning_b='high')
+        simple_run.save_json(logs / 'state.json', {'status': 'stopped', 'model_profile': original})
+        simple_run.save_json(logs / 'run-manifest.json', {'model_profile': original})
+        simple_run.save_json(logs / 'desktop-models.json', self.profile)
+        self.controller.logs = logs
+        self.controller.settings_path.parent.mkdir(parents=True)
+        simple_run.save_json(self.controller.settings_path,
+                             {'identity': self.controller.configuration_identity(), 'profile': self.profile})
+        protected = [self.controller.settings_path, *logs.iterdir()]
+        before = {path: path.read_bytes() for path in protected}
+        self.controller.load_configuration()
+        preferences = dict(self.controller.model_preferences, model_a='fixture-model', effort_a='low')
+        self.assertTrue(self.bridge.save_model_preferences(preferences)['ok'])
+        self.assertEqual(self.controller.configuration, self.profile)
+        with patch('auto_coding.desktop_control.launch_runner', return_value={'ok': True}) as launch:
+            self.assertTrue(self.controller._launch(3, True)['ok'])
+            self.assertEqual(launch.call_args.kwargs['model_options'], self.profile)
+        self.assertEqual({path: path.read_bytes() for path in protected}, before)
+
+    def test_catalog_supports_future_efforts_for_exact_selected_model(self):
+        models = catalog_fixture()
+        models[2]['efforts'] = ['future_effort_2']
+        models[2]['default'] = 'future_effort_2'
+        preferences = dict(model_catalog.model_preferences(self.profile), effort_a='future_effort_2')
+        self.assertEqual(model_catalog.validate_preferences(preferences, models), preferences)
+        with self.assertRaises(ValueError):
+            model_catalog.validate_preferences(dict(preferences, effort_b='future_effort_2'), models)
+        models[1]['efforts'] = ['low']
+        with self.assertRaises(ValueError):
+            model_catalog.validate_preferences(preferences, models)
+
     def test_batch_changes_keep_model_preferences_independent_and_restorable(self):
         from auto_coding.batch_storage import create_batch
         self.assertTrue(self.bridge.apply_configuration(self.profile)['ok'])
         settings = self.controller.settings_path
         content = settings.read_bytes()
+        preferences_path = self.controller.preferences_path
+        preferences_content = preferences_path.read_bytes()
         parent = self.root / 'batches'
         first, second = create_batch(parent, 'first'), create_batch(parent, 'second')
         for batch in (first, second):
             self.assertTrue(self.bridge.save_batch(str(parent), str(batch))['ok'])
             self.assertEqual(self.controller.settings_path, settings)
             self.assertEqual(settings.read_bytes(), content)
+            self.assertEqual(self.controller.preferences_path, preferences_path)
+            self.assertEqual(preferences_path.read_bytes(), preferences_content)
             self.controller.configuration = None
             self.controller.load_configuration()
             self.assertEqual(self.controller.configuration, self.profile)
@@ -166,6 +325,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(self.bridge.apply_configuration(self.profile)['ok'])
         self.catalog.return_value = catalog_fixture()[:1]
         self.controller.load_configuration()
+        self.controller.refresh_models()
         self.assertFalse(self.controller.configuration_status()['ready'])
         self.assertEqual(self.controller.configuration, self.profile)
         self.catalog.side_effect = ValueError('Unavailable')

@@ -78,8 +78,11 @@ class DesktopUITests(unittest.TestCase):
                          {'nav-dashboard', 'nav-configuration'})
         self.assertNotIn('dialog', markup.tags)
         self.assertIn('hidden', markup.nodes['configuration'][1])
-        for name in ('audit-model', 'model-a', 'model-b', 'effort-a', 'effort-b'):
+        for name in ('audit-model', 'model-a', 'model-b', 'effort-a', 'effort-b', 'effort-audit'):
             self.assertEqual(markup.nodes[name][0], 'select')
+        self.assertIn('disabled', markup.nodes['effort-audit'][1])
+        self.assertIn('<option value="high">high</option>', HTML)
+        self.assertIn('save-models', markup.nodes)
         self.assertNotIn('1000px', HTML)
         self.assertNotIn('place-items:center', HTML)
         self.assertNotIn('showModal', HTML)

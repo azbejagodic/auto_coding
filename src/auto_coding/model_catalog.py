@@ -66,21 +66,57 @@ def load_catalog(repo):
         models = json.loads(result.stdout)
         if not isinstance(models, list) or not models:
             raise ValueError()
-        return models
-    except (ValueError, TypeError):
+        return validate_catalog(models)
+    except (ValueError, TypeError, KeyError):
         raise ValueError('Invalid Codex catalog response. Update the CLI and refresh models.') from None
+
+
+def validate_catalog(models):
+    """Validate the helper result before exposing any entries to selectors."""
+    if not isinstance(models, list) or not models or len(models) > 1000:
+        raise ValueError('Empty or oversized Codex model catalog. Refresh models.')
+    seen = set()
+    for item in models:
+        if not isinstance(item, dict):
+            raise ValueError('Invalid Codex model catalog entry. Update the CLI and refresh models.')
+        model, efforts = item.get('model'), item.get('efforts')
+        if (not isinstance(model, str) or not IDENTIFIER.fullmatch(model) or model in seen
+                or not isinstance(efforts, list) or not efforts
+                or any(not isinstance(e, str) or not EFFORT.fullmatch(e) for e in efforts)
+                or len(set(efforts)) != len(efforts) or item.get('default') not in efforts
+                or not isinstance(item.get('displayName'), str)):
+            raise ValueError('Unsupported Codex model catalog format. Update the CLI and refresh models.')
+        seen.add(model)
+    return models
+
+
+PREFERENCE_FIELDS = ('model_audit', 'effort_audit', 'model_a', 'effort_a', 'model_b', 'effort_b')
+
+
+def model_preferences(profile):
+    """Extract legacy profiles without changing their authorization format."""
+    return {key: profile.get(key, 'high' if key == 'effort_audit' else None)
+            for key in PREFERENCE_FIELDS}
+
+
+def validate_preferences(preferences, models):
+    if not isinstance(preferences, dict) or set(preferences) != set(PREFERENCE_FIELDS):
+        raise ValueError('Save all three model and reasoning selections together.')
+    if preferences['effort_audit'] != 'high':
+        raise ValueError('Plan Audit reasoning must be high. Review and save model preferences.')
+    catalog = {m['model']: m for m in models}
+    for role in ('audit', 'a', 'b'):
+        model, effort = preferences['model_' + role], preferences['effort_' + role]
+        if (not isinstance(model, str) or not isinstance(effort, str)
+                or model not in catalog or effort not in catalog[model]['efforts']):
+            raise ValueError(f'Model/reasoning for {role.upper()} is unavailable. Refresh models and save a supported selection.')
+    return dict(preferences)
 
 
 def validate_profile(profile, models):
     if not isinstance(profile, dict):
         raise ValueError('Apply model configuration first.')
-    catalog = {m['model']: m for m in models}
-    for role in ('audit', 'a', 'b'):
-        model = profile.get('model_' + role)
-        effort = 'high' if role == 'audit' else profile.get('effort_' + role)
-        if (not isinstance(model, str) or not isinstance(effort, str)
-                or model not in catalog or effort not in catalog[model]['efforts']):
-            raise ValueError(f'Model/reasoning for {role.upper()} is unavailable. Refresh models and apply configuration.')
+    validate_preferences(model_preferences(profile), models)
     if type(profile.get('attempts')) is not int or not 1 <= profile['attempts'] <= 10:
         raise ValueError('Attempts must be a whole number from 1 to 10.')
     if not isinstance(profile.get('goal'), str) or len(profile['goal']) > 4000:

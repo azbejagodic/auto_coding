@@ -364,7 +364,7 @@ class DesktopBridgeTests(unittest.TestCase):
                           "job_status", "download_audit", "download_logs", "start", "start_audit", "resume", "stop_after_task", "snapshot", "evidence",
                           "connect_github", "github_repositories", "github_branches",
                           "create_github_branch", "checkout_github_branch", "fetch_github", "push_approved_commits",
-                          "refresh_models", "apply_configuration", "choose_batch_parent",
+                          "refresh_models", "apply_configuration", "discover_models", "save_model_preferences", "choose_batch_parent",
                           "choose_batch", "create_batch", "save_batch"})
 
     @patch("auto_coding.desktop_control.Popen")
@@ -660,6 +660,31 @@ class DurableAuditBridgeTests(unittest.TestCase):
                        "evidence_sha256":self.audit.digest(evidence)}
         self.engine.save_json(self.ledger, self.record)
         return evidence
+
+    def test_audit_snapshot_rejects_applied_changes_but_preferences_leave_approval_unchanged(self):
+        from auto_coding.model_catalog import model_preferences
+        evidence = self.save_evidence()
+        original = dict(self.controller.configuration)
+        launch_logs = self.controller._audit_launch_path(evidence['identity'])
+        launch_logs.mkdir(parents=True)
+        intent = launch_logs / 'desktop-audit.json'
+        self.engine.save_json(intent, {'model_profile': original})
+        protected = [intent, self.ledger, self.directory / 'audit-evidence.json']
+        before = {path: path.read_bytes() for path in protected}
+        self.assertTrue(self.controller.audit_status()['start_approved'])
+        preferences = dict(model_preferences(original), effort_a='low')
+        self.assertTrue(self.bridge.save_model_preferences(preferences)['ok'])
+        self.assertTrue(self.controller.audit_status()['start_approved'])
+        self.controller.configuration = dict(original, effort_a='low')
+        status = self.controller.audit_status()
+        self.assertFalse(status['start_approved'])
+        self.assertIn('changed since audit', status['error'])
+        with patch.object(self.controller, 'start') as launch:
+            self.assertFalse(self.bridge.start()['ok'])
+            launch.assert_not_called()
+        self.assertEqual({path: path.read_bytes() for path in protected}, before)
+        self.controller.configuration = original
+        self.assertTrue(self.controller.audit_status()['start_approved'])
 
     def test_approval_arrives_while_other_run_busy_then_recovers_without_second_audit(self):
         self.check["errors"] = ["An earlier desktop run may still be active."]

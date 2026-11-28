@@ -26,10 +26,11 @@ from auto_coding import run_lifecycle, stop_control
 from auto_coding.run_launcher import launch_runner
 from auto_coding import plan_audit, simple_run
 from auto_coding.reviewer_permissions import check_audit_model
-from auto_coding.model_catalog import load_catalog, validate_profile
+from auto_coding.model_catalog import (load_catalog, validate_profile, model_preferences,
+    validate_preferences, validate_catalog)
 from auto_coding.batch_storage import (BatchStorage, SOURCE, create_batch, import_plan,
     verify_imported_plan, RunLocations, run_directories, validate_batch)
-from auto_coding.desktop_settings import settings_root, safe_path
+from auto_coding.desktop_settings import settings_root, safe_path, read_settings, write_settings
 
 MAX_SETTINGS_BYTES = 64 * 1024
 
@@ -61,6 +62,12 @@ class DesktopController:
         self.catalog = []
         self.catalog_error = 'Start desktop_app with --repo PATH, then refresh Codex models.'
         self._configuration_identity = None
+        self.preferences_path = self.settings_path.with_name('model-preferences.json')
+        self.model_preferences = None
+        self.preferences_error = None
+        self._catalog_lock = threading.Lock()
+        self._preferences_lock = threading.RLock()
+        self._discovery_thread = None
 
     def batch_status(self):
         return self.batch.status((self.repo,) if self.repo else ())
@@ -94,11 +101,91 @@ class DesktopController:
             if self.runs_dir != self.batch.selected / '03_Runs':
                 raise ValueError('Batch storage selection changed. Save again.')
 
-    def refresh_models(self):
+    def discover_models(self):
+        """Start a single bounded discovery worker; never block the native UI."""
+        if self._discovery_thread is not None and self._discovery_thread.is_alive():
+            return {'ok': True, 'pending': True}
+        self.catalog_error = 'Discovering authenticated Codex models...'
+        # Let the bounded transport finish ownership/cleanup even if the window closes.
+        self._discovery_thread = threading.Thread(target=self._discover_models, daemon=False)
+        self._discovery_thread.start()
+        return {'ok': True, 'pending': True}
+
+    def _discover_models(self):
+        for _ in range(2):
+            repo = self.repo
+            self.refresh_models()
+            if self.repo == repo:
+                self.load_model_preferences()
+                break
+
+    def load_model_preferences(self):
+        with self._preferences_lock:
+            self._load_model_preferences()
+
+    def _load_model_preferences(self):
+        """Migrate only reusable choices. Authorization and run files stay untouched."""
+        preferences = None
         try:
-            if self.repo is None:
-                raise ValueError('Start desktop_app with --repo PATH to select a verified checkout before refreshing models.')
-            self.catalog = load_catalog(self.repo)
+            forbidden = (SOURCE,) + ((self.repo,) if self.repo else ())
+            path = self.preferences_path
+            if any(path.resolve().is_relative_to(root) for root in forbidden):
+                raise ValueError('Model preferences must be outside source and target checkouts.')
+            if path.exists():
+                saved = read_settings(path)
+                if set(saved) != {'version', 'preferences'} or saved['version'] != 1:
+                    raise ValueError('Unsupported model preferences format. Review and save preferences.')
+                preferences = saved['preferences']
+            elif self.settings_path.exists():
+                legacy = read_settings(self.settings_path)['profile']
+                # Legacy profiles have implicit High, or an explicit High from newer clients.
+                if not isinstance(legacy, dict):
+                    raise ValueError('Invalid legacy model profile.')
+                preferences = model_preferences(legacy)
+                validate_profile({key: value for key, value in legacy.items() if key != 'effort_audit'}, self.catalog)
+            else:
+                self.model_preferences, self.preferences_error = None, None
+                return
+            self.model_preferences = preferences
+            validate_preferences(preferences, self.catalog)
+            if not path.exists():
+                write_settings(path, {'version': 1, 'preferences': preferences}, forbidden=forbidden)
+            self.preferences_error = None
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.model_preferences = preferences if isinstance(preferences, dict) else {}
+            self.preferences_error = 'Model preferences: ' + str(exc) + ' Review selections and Save models.'
+
+    def save_model_preferences(self, preferences):
+        with self._preferences_lock:
+            return self._save_model_preferences(preferences)
+
+    def _save_model_preferences(self, preferences):
+        try:
+            status = self.job_status()
+            if status['active'] is not False or status.get('uncertain'):
+                raise ValueError('Model preferences are locked while execution is active or uncertain.')
+            if not self.refresh_models()['ok']:
+                raise ValueError(self.catalog_error)
+            preferences = validate_preferences(preferences, self.catalog)
+            write_settings(self.preferences_path, {'version': 1, 'preferences': preferences},
+                           forbidden=(SOURCE,) + ((self.repo,) if self.repo else ()))
+            self.model_preferences = preferences
+            self.preferences_error = None
+            return {'ok': True, 'message': 'Model preferences saved. Apply configuration to authorize these choices for the selected plan.'}
+        except (OSError, ValueError, TypeError) as exc:
+            return self._fail(str(exc))
+
+    def refresh_models(self):
+        with self._catalog_lock:
+            return self._refresh_models()
+
+    def _refresh_models(self):
+        repo = self.repo
+        try:
+            models = validate_catalog(load_catalog(repo or SOURCE))
+            if self.repo != repo:
+                raise ValueError('Checkout changed during discovery. Refresh Codex models.')
+            self.catalog = models
             self.catalog_error = None
             return {'ok': True, 'models': self.catalog}
         except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
@@ -106,7 +193,8 @@ class DesktopController:
                     or (getattr(exc, 'process_started', None) is True
                         and getattr(exc, 'cleanup_confirmed', None) is not True)):
                 from auto_coding.repository_ownership import preserve_process_uncertainty
-                preserve_process_uncertainty(self.repo, self.logs or self.runs_dir)
+                if repo is not None:
+                    preserve_process_uncertainty(repo, self.logs or self.runs_dir)
                 self._launch_uncertain = True
             self.catalog = []
             self.catalog_error = (str(exc) if self.repo is None else 'Codex catalog unavailable. Check CLI installation, sign-in and configuration; refresh models.')
@@ -140,6 +228,10 @@ class DesktopController:
             return {'ready': False, 'reason': self.catalog_error or str(exc)}
 
     def apply_configuration(self, profile):
+        with self._preferences_lock:
+            return self._apply_configuration(profile)
+
+    def _apply_configuration(self, profile):
         try:
             status = self.job_status()
             if status['active'] is not False or status.get('uncertain'):
@@ -171,36 +263,33 @@ class DesktopController:
                     stream.write(content)
                     stream.flush()
                     os.fsync(stream.fileno())
+                preferences = validate_preferences(model_preferences(profile), self.catalog)
+                write_settings(self.preferences_path, {'version': 1, 'preferences': preferences},
+                               forbidden=(SOURCE, self.repo))
                 temporary.replace(path)
             finally:
                 if created:
                     temporary.unlink(missing_ok=True)
             self.configuration, self._configuration_identity = profile, identity
+            self.model_preferences, self.preferences_error = preferences, None
             return {'ok': True, 'message': 'Configuration ready. Return to Dashboard to audit.'}
         except (OSError, ValueError, PilotError) as exc:
             return self._fail(str(exc))
 
     def load_configuration(self):
-        """Restore choices only after the user explicitly selects the same identity."""
+        """Read authorization without a CLI probe; startup discovery is asynchronous."""
         try:
             path = self.settings_path
-            if (self.repo is None or path.resolve().is_relative_to(self.repo)
-                    or path.resolve().is_relative_to(SOURCE)
-                    or safe_path(path).stat().st_nlink != 1 or path.stat().st_size > MAX_SETTINGS_BYTES):
-                return
-            with path.open('rb') as stream:
-                raw = stream.read(MAX_SETTINGS_BYTES + 1)
-            if len(raw) > MAX_SETTINGS_BYTES:
-                return
-            saved = json.loads(raw.decode('utf-8'))
-            if not isinstance(saved, dict) or not isinstance(saved.get('profile'), dict):
-                return
+            if (path.resolve().is_relative_to(SOURCE)
+                    or (self.repo is not None and path.resolve().is_relative_to(self.repo))):
+                raise ValueError('Settings must be outside source and target checkouts.')
+            saved = read_settings(path)
             if saved['identity'] == self.configuration_identity():
                 self.configuration = saved['profile']
                 self._configuration_identity = saved['identity']
-                self.refresh_models()
         except (OSError, ValueError, KeyError, TypeError, PilotError):
             pass
+        self.load_model_preferences()
 
     def checkout_busy(self, repo) -> bool:
         """Fail closed for a matching checkout's active or ambiguous run records."""
@@ -387,7 +476,8 @@ class DesktopController:
                     raise ValueError(f"Audit launch already recorded; reopen {logs}. No automatic retry is allowed.") from None
                 self.logs = logs
                 simple_run.save_json(logs / "desktop-audit.json", {"identity": identity,
-                    "configuration": config, "directory": str(logs / "audit")})
+                    "configuration": config, "directory": str(logs / "audit"),
+                    "model_profile": dict(self.configuration) if self.configuration else None})
                 self.process_history = []
                 self.exit_code = None
                 return launch_runner(self, repo=self.repo, plan=self.plan, logs=logs, attempts=1,
@@ -478,6 +568,11 @@ class DesktopController:
             result.update(identity=evidence["identity"], configuration=evidence["configuration"], report=report)
             if evidence["identity"] != identity or evidence["configuration"]["controller_tests"] is not False:
                 raise ValueError("Audit target or verification configuration changed; audit the revised inputs")
+            audit_intent = launch_logs / 'desktop-audit.json'
+            if audit_intent.exists():
+                snapshot = plan_audit.read_json(audit_intent).get('model_profile')
+                if snapshot is not None and snapshot != self.configuration:
+                    raise ValueError('Model configuration changed since audit. Restore the audited configuration or revise the plan for a new audit.')
             result["status"] = report["decision"]
             if report["decision"] == "APPROVE":
                 plan_audit.authorize(simple_run, directory, self.repo, fingerprint, tasks,

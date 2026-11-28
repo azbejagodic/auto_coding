@@ -40,11 +40,13 @@ let evidenceReads = 0;
 let snapshotReads = 0;
 let pendingSnapshot = null;
 const api = {
+  discover_models: async () => { calls.push(['discover_models']); return {ok:true, pending:true}; },
+  save_model_preferences: async preferences => { calls.push(['save_model_preferences', preferences]); data.controller.model_preferences = preferences; return {ok:true}; },
   choose_batch_parent: async () => ({ok:true, path:'C:/batches'}),
   choose_batch: async () => ({ok:true, cancelled:true}),
   create_batch: async (parent, name) => { calls.push(['create_batch', parent, name]); return {ok:true, path:parent + '/' + name}; },
   save_batch: async (parent, selected) => { calls.push(['save_batch', parent, selected]); data.controller.batch = {parent, selected, ready:true}; return {ok:true}; },
-  apply_configuration: async profile => { calls.push(['apply_configuration', profile]); data.controller.configuration_ready = true; data.controller.configuration = profile; return {ok:true}; },
+  apply_configuration: async profile => { calls.push(['apply_configuration', profile]); data.controller.configuration_ready = true; data.controller.configuration = profile; data.controller.model_preferences = {model_audit:profile.model_audit, effort_audit:'high', model_a:profile.model_a, effort_a:profile.effort_a, model_b:profile.model_b, effort_b:profile.effort_b}; return {ok:true}; },
   github_repositories: async () => ({ok:true, available:false, repositories:[], message:'Enter OWNER/REPO manually; Git authentication remains available.'}),
   connect_github: async repository => { calls.push(['connect_github', repository]);
     if (repository === 'bad/repo') return {ok:false, error:'GitHub authentication failed <img onerror=bad()>; authenticate Git and retry.'};
@@ -80,6 +82,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
 (async () => {
   assert(get('start').disabled);
   await listeners.pywebviewready(); await flush();
+  assert(calls.some(call => call[0] === 'discover_models'), 'Startup discovers without Refresh');
   assert.equal(get('run-status').textContent, 'Idle');
   assert.equal(get('plan-path').textContent, 'Selected JSON file');
   assert(get('start').disabled && get('download-audit').disabled && get('download-logs').disabled);
@@ -178,6 +181,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
   assert(get('start-audit').disabled, 'Missing configuration locks audit');
   await click('nav-configuration');
   assert(!calls.some(call => call[0] === 'start_audit'));
+  assert.deepEqual(get('audit-model').children.map(n => n.value), ['', 'explicit-auditor', 'real-reviewer'], 'Audit filters models without High');
   get('audit-model').value = 'explicit-auditor'; get('audit-model').oninput();
   get('audit-goal').value = 'Exact goal';
   get('model-a').value = 'real-fast'; get('model-a').onchange();
@@ -188,6 +192,11 @@ const click = async id => { await get(id).onclick(); await flush(); };
   assert.equal(get('effort-a').value, 'high', 'Changing model resets unsupported effort to real default');
   get('model-b').value = 'real-reviewer'; get('model-b').onchange();
   get('effort-b').value = 'xhigh'; get('effort-b').onchange();
+  await click('save-models');
+  assert.equal(data.controller.model_preferences.effort_audit, 'high');
+  assert.equal(data.controller.model_preferences.effort_b, 'xhigh');
+  assert.equal(data.controller.configuration, undefined, 'Separate Save does not authorize a plan');
+  assert(get('start-audit').disabled);
   await click('apply-configuration');
   assert.equal(data.controller.configuration.effort_b, 'xhigh');
   assert.equal(data.controller.configuration.model_a, 'real-reviewer');
@@ -390,5 +399,19 @@ const click = async id => { await get(id).onclick(); await flush(); };
   document.hidden = false; listeners.pagehide(); await poll(); tick();
   assert.equal(snapshotReads, beforeHidden);
   listeners.pageshow(); await flush(); assert(snapshotReads > beforeHidden);
+  // Restoring invalid saved efforts never picks a default from the catalog.
+  await click('apply-configuration');
+  data.controller.model_preferences.effort_a = 'retired-effort';
+  data.controller.preferences_error = 'Review selections and Save models.';
+  await poll();
+  assert.equal(get('effort-a').value, '');
+  assert(get('effort-a').children.some(n => n.textContent.includes('retired-effort')));
+  assert(get('model-preferences-status').textContent.includes('Review selections'));
+  const futureModel = data.controller.models.find(m => m.model === 'real-fast');
+  futureModel.efforts = ['future_effort_2']; futureModel.default = 'future_effort_2';
+  await poll();
+  get('model-a').value = 'real-fast'; get('model-a').onchange();
+  assert.deepEqual(get('effort-a').children.map(n => n.value), ['future_effort_2']);
+  assert.equal(get('effort-a').value, 'future_effort_2');
   console.log('Dashboard selection, audit, authorization, recovery, export and state contracts passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
