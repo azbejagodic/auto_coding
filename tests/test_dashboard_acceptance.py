@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -127,6 +128,264 @@ class DashboardAcceptanceTests(unittest.TestCase):
         child.code = self.cli(child.argv[4:], child.options['env'])
         self.bridge._controller.poll()
         return child.code
+
+    def automatic_audit(self):
+        parent = self.root / 'batches'
+        parent.mkdir()
+        created = self.bridge.create_batch(str(parent), 'Automatic')
+        self.assertTrue(created['ok'], created)
+        self.assertTrue(self.bridge.save_batch(str(parent), created['path'])['ok'])
+        self.assertTrue(self.bridge.select_plan(str(self.plan))['ok'])
+        self.assertTrue(self.bridge.apply_configuration(dict(self.controller.configuration))['ok'])
+        result = self.bridge.start_audit('fixture-auditor', '')
+        self.assertTrue(result['ok'], result)
+        self.assertIsNotNone(self.bridge._automatic_start)
+        return self.children[-1]
+
+    def assert_automatic_blocked(self):
+        for _ in range(3):
+            self.bridge.snapshot()
+        self.assertEqual(len(self.children), 1)
+        self.assertIsNone(self.bridge._automatic_start)
+        self.assertEqual(self.calls, [])
+
+    def test_automatic_start_waits_for_exit_recovers_lost_callback_and_consumes_once(self):
+        child = self.automatic_audit()
+        code = self.cli(child.argv[4:], child.options['env'])
+        self.assertEqual(code, 0)
+        for _ in range(2):
+            self.bridge.snapshot()  # Durable approval alone cannot prove completion.
+        self.assertEqual(len(self.children), 1)
+        child.code = code  # No completion callback: the next snapshot recovers it.
+        self.bridge.snapshot()
+        self.assertEqual(len(self.children), 2)
+        self.assertIn('--approved-audit', self.children[-1].argv)
+        self.assertNotIn('--auto-push-repository', self.children[-1].argv)
+        self.assertEqual(self.dialogs.confirm.call_count, 2)
+        for _ in range(3):
+            self.bridge.snapshot()
+        self.assertEqual(len(self.children), 2)
+
+    def test_automatic_start_declined_confirmation_is_never_retried(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        self.dialogs.confirm.return_value = False
+        self.assert_automatic_blocked()
+        self.assertEqual(self.dialogs.confirm.call_count, 2)
+
+    def test_automatic_start_stop_between_approval_and_launch(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        self.bridge.stop_after_task(None)
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_stop_during_native_confirmation(self):
+        import threading
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        threads = []
+        def stop(_):
+            thread = threading.Thread(target=lambda: self.bridge.stop_after_task(None))
+            threads.append(thread)
+            thread.start()
+            self.assertTrue(self.bridge._auto_cancel.wait(5))
+            return True
+        self.dialogs.confirm.side_effect = stop
+        self.assert_automatic_blocked()
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+
+    def test_automatic_start_overlapping_manual_start_and_repeated_event(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        def manual(_):
+            self.bridge.snapshot()  # Reentrant poll cannot reuse a consumed ticket.
+            self.assertFalse(self.bridge.start()['ok'])
+            return True
+        self.dialogs.confirm.side_effect = manual
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_restart_does_not_restore_ticket(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        self.bridge = Bridge(controller=self.controller, dialogs=self.dialogs)
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_manual_start_consumes_pending_transition(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        self.assertTrue(self.bridge.start()['ok'])
+        for _ in range(3):
+            self.bridge.snapshot()
+        self.assertEqual(len(self.children), 2)
+
+    def test_automatic_start_rejects_saved_configuration_change(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        saved = json.loads(self.controller.settings_path.read_text())
+        saved['profile']['attempts'] = 4
+        self.controller.settings_path.write_text(json.dumps(saved))
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_rejects_audit_process_failure_even_with_approval(self):
+        child = self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        child.code = 1
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_rejects_uncertain_cleanup(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        self.controller._launch_uncertain = True
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_rejects_malformed_evidence(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        (self.controller.logs / 'audit' / 'audit-evidence.json').write_text('{}')
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_rejects_changed_plan(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        self.controller.plan.write_text('{}')
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_rejects_changed_head(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        self.git('commit', '--allow-empty', '-m', 'Changed target')
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_rejects_nonapproval(self):
+        self.decision = 'REVISE'
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 1)
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_rejects_rejection(self):
+        self.decision = 'REJECT'
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 1)
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_rejects_block(self):
+        self.decision = 'BLOCK'
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 1)
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_does_not_arm_reused_historical_approval(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        result = self.bridge.start_audit('fixture-auditor', '')
+        self.assertTrue(result['reused'], result)
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_rejects_overlapping_active_run(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        self.controller.process = Mock()
+        self.controller.process.poll.return_value = None
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_stop_during_final_input_verification(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        original = self.controller.automatic_audit_context
+        def stop_during_check():
+            context = original()
+            self.bridge.stop_after_task(None)
+            return context
+        def confirm(_):
+            self.controller.automatic_audit_context = stop_during_check
+            return True
+        self.dialogs.confirm.side_effect = confirm
+        self.assert_automatic_blocked()
+
+    def test_automatic_start_stop_during_controller_preflight_cleans_reservation(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        audit_logs = self.controller.logs
+        original = self.controller.refresh_models
+        def stop_during_discovery():
+            result = original()
+            if self.controller.logs != audit_logs:
+                self.bridge._auto_cancel.set()
+            return result
+        self.controller.refresh_models = stop_during_discovery
+        self.assert_automatic_blocked()
+        from auto_coding.repository_ownership import execution_lock
+        lock = execution_lock(self.repo, '.job.lock')
+        self.assertTrue(lock is None or not lock.exists())
+        metadata = json.loads((self.controller.logs / 'desktop-run.json').read_text())
+        self.assertEqual(metadata['status'], 'stopped')
+
+    def test_automatic_start_stop_after_final_guard_prevents_spawn(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        original = self.bridge._check_automatic_start
+        threads = []
+
+        def checked(ticket, *, spawning=False):
+            original(ticket, spawning=spawning)
+            if spawning:
+                # Stop lands after the final input/cancellation check returned,
+                # exactly where the former check-then-Popen race existed.
+                thread = threading.Thread(target=lambda: self.bridge.stop_after_task(None))
+                threads.append(thread)
+                thread.start()
+                self.assertTrue(ticket['cancel'].wait(5))
+
+        with patch.object(self.bridge, '_check_automatic_start', side_effect=checked):
+            self.assert_automatic_blocked()
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(threads), 1)
+        from auto_coding.repository_ownership import execution_lock
+        lock = execution_lock(self.repo, '.job.lock')
+        self.assertTrue(lock is None or not lock.exists())
+        metadata = json.loads((self.controller.logs / 'desktop-run.json').read_text())
+        self.assertEqual(metadata['status'], 'stopped')
+
+    def test_automatic_spawn_serializes_stop_then_uses_ordinary_stop(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        threads, results = [], []
+        entered = threading.Event()
+
+        def stop():
+            entered.set()
+            results.append(self.bridge.stop_after_task(None))
+
+        def spawn(argv, **options):
+            acquired = self.bridge._auto_spawn_lock.acquire(blocking=False)
+            if acquired:
+                self.bridge._auto_spawn_lock.release()
+            self.assertFalse(acquired, 'Popen must share the cancellation lock')
+            thread = threading.Thread(target=stop)
+            threads.append(thread)
+            thread.start()
+            self.assertTrue(entered.wait(5))
+            self.assertFalse(self.bridge._auto_cancel.is_set())
+            return self.spawn_child(argv, **options)
+
+        with patch('auto_coding.desktop_control.Popen', side_effect=spawn), patch.object(
+                self.controller, 'stop_after_task', wraps=self.controller.stop_after_task) as ordinary_stop:
+            self.bridge.snapshot()
+            for thread in threads:
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+            ordinary_stop.assert_called_once_with(None)
+        self.assertEqual(len(self.children), 2)
+        self.assertEqual(len(results), 1)
+        self.assertFalse(results[0]['ok'])  # No valid durable stop identity yet.
+        self.assertTrue(self.bridge._auto_cancel.is_set())
+        for _ in range(3):
+            self.bridge.snapshot()
+        self.assertEqual(len(self.children), 2)
 
     def cli_audit(self):
         return self.cli(['audit', '--repo', str(self.repo), '--logs', str(self.audit_dir),

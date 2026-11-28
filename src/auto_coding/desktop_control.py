@@ -493,6 +493,33 @@ class DesktopController:
                     self._launch_uncertain = True
                 return self._fail(str(exc))
 
+    def automatic_audit_context(self):
+        """Snapshot saved inputs for a session-only automatic Start ticket.
+
+        This grants no launch permission. Both the bridge and normal Start must
+        still validate the completed audit and all ordinary launch gates.
+        """
+        if not self._batch_required:
+            raise ValueError('Automatic Start requires a saved batch selection.')
+        self._require_batch()
+        batch = self.batch.require((self.repo,) if self.repo else ())
+        if read_settings(self.batch.settings) != dict(
+                parent=str(self.batch.parent), selected=str(self.batch.selected), id=batch['id']):
+            raise ValueError('Saved batch selection changed. Review and Save the batch.')
+        if (self.plan is None or self.plan.parent != self.batch.selected / '01_Plans'
+                or not self.plan.name.startswith('Plan_')):
+            raise ValueError('Automatic Start requires the immutable plan imported into the saved batch.')
+        verify_imported_plan(self.plan)
+        saved = read_settings(self.settings_path)
+        if saved != {'identity': self._configuration_identity, 'profile': self.configuration}:
+            raise ValueError('Saved configuration changed; review and apply configuration.')
+        _, _, identity, config = plan_audit.audit_inputs(
+            simple_run, self.plan, self.repo, model=self.configuration['model_audit'],
+            goal=self.configuration['goal'], controller_tests=False)
+        return {'identity': identity, 'configuration': config,
+                'saved': saved, 'batch': str(self.batch.selected), 'batch_id': batch['id'],
+                'plan': str(self.plan), 'runs': str(self.runs_dir)}
+
     def audit_status(self) -> dict:
         """Revalidate durable evidence independently of another run's availability.
 
@@ -663,7 +690,7 @@ class DesktopController:
                     and not self._valid_pid(item.get("pid"))))
 
     @serialized_launch
-    def start(self, attempts: int = 3, auto_push: bool = False) -> dict:
+    def start(self, attempts: int = 3, auto_push: bool = False, *, start_guard=None) -> dict:
         with self._lock:
             if self.process is not None and self.process.poll() is None:
                 return self._fail("A desktop run is already active.")
@@ -695,7 +722,8 @@ class DesktopController:
                 self.process_history = []
                 self.exit_code = None
                 self._metadata(logs)
-                return self._launch(attempts, False, auto_push=auto_push, approved_audit=approved_audit)
+                return self._launch(attempts, False, auto_push=auto_push,
+                                    approved_audit=approved_audit, start_guard=start_guard)
             except (OSError, ValueError, PilotError) as exc:
                 return self._fail(str(exc))
 
@@ -738,7 +766,8 @@ class DesktopController:
             except (OSError, ValueError, KeyError, TypeError, PilotError) as exc:
                 return self._fail(str(exc))
 
-    def _launch(self, attempts: int, resume: bool, auto_push: bool = False, approved_audit=None) -> dict:
+    def _launch(self, attempts: int, resume: bool, auto_push: bool = False, approved_audit=None,
+                start_guard=None) -> dict:
         config = None
         if resume:
             config = read_run(self.logs).get("state", {}).get("auto_push")
@@ -751,9 +780,19 @@ class DesktopController:
             validate_profile(profile, self.catalog)
             if not resume:
                 simple_run.save_json(self.logs / 'desktop-models.json', profile)
+        spawn = Popen
+        if start_guard is not None:
+            def spawn(*args, **kwargs):
+                # Keep the existing launcher's reservation/metadata cleanup on
+                # cancellation, including Stop during controller preflight.
+                try:
+                    with start_guard():
+                        return Popen(*args, **kwargs)
+                except Exception as exc:
+                    raise OSError(str(exc)) from exc
         return launch_runner(self, repo=self.repo, plan=self.plan, logs=self.logs, attempts=attempts,
                              model_options=profile,
-                             resume=resume, publication=config, approved_audit=approved_audit, popen=Popen, persist_metadata=self._metadata,
+                             resume=resume, publication=config, approved_audit=approved_audit, popen=spawn, persist_metadata=self._metadata,
                              reserve=reserve_job, cancel=cancel_reservation, fail=self._fail)
 
     def saved_model_profile(self):

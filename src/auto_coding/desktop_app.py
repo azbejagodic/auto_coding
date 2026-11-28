@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import sys
@@ -390,6 +391,10 @@ class Bridge:
         self._dialogs = dialogs
         self._lock = threading.RLock()
         self._launch_lock = threading.Lock()
+        self._auto_spawn_lock = threading.Lock()
+        self._automatic_start = None
+        self._auto_cancel = threading.Event()
+        self._automatic_notice = None
         self._root = Path(root).expanduser() if root is not None else None
         self._selection_error = None
         self._approved_evidence = {}
@@ -403,6 +408,7 @@ class Bridge:
         return {"ok": False, "error": str(exc) or type(exc).__name__}
 
     def _select(self, kind, path):
+        self._cancel_automatic_start()
         with self._lock:
             try:
                 if path is None:
@@ -456,6 +462,7 @@ class Bridge:
             return self._controller.configure_batch('create', parent=parent, name=name)
 
     def save_batch(self, parent, selected):
+        self._cancel_automatic_start()
         with self._lock:
             return self._controller.configure_batch('save', parent=parent, selected=selected)
 
@@ -463,6 +470,8 @@ class Bridge:
         return self._select("repo", path)
 
     def _github(self, action, *args, **kwargs):
+        if action not in {'list_repositories', 'branches', 'push_eligibility'}:
+            self._cancel_automatic_start()
         try:
             result = self._controller.github(action, *args, **kwargs)
             self._selection_error = result.get("error")
@@ -508,6 +517,7 @@ class Bridge:
             return self._controller.discover_models()
 
     def save_model_preferences(self, preferences):
+        self._cancel_automatic_start()
         with self._lock:
             return self._controller.save_model_preferences(preferences)
 
@@ -516,6 +526,7 @@ class Bridge:
             return self._controller.refresh_models()
 
     def apply_configuration(self, profile):
+        self._cancel_automatic_start()
         with self._lock:
             return self._controller.apply_configuration(profile)
 
@@ -643,6 +654,7 @@ class Bridge:
                         "error": str(exc), "resume_ready": False}
 
     def _launch(self, action, attempts, auto_push=False):
+        self._cancel_automatic_start()
         if not self._launch_lock.acquire(blocking=False):
             return {"ok": False, "error": "A launch confirmation is already in progress."}
         try:
@@ -650,9 +662,11 @@ class Bridge:
         finally:
             self._launch_lock.release()
 
-    def _confirmed_launch(self, action, attempts, auto_push=False):
+    def _confirmed_launch(self, action, attempts, auto_push=False, *, automatic=None):
         with self._lock:
             try:
+                if automatic is not None:
+                    self._check_automatic_start(automatic)
                 if type(attempts) is not int or not 1 <= attempts <= 10:
                     raise ValueError("Attempts must be an integer between 1 and 10.")
                 if action == 'start':
@@ -716,6 +730,9 @@ class Bridge:
                     if self._controller.saved_model_profile() != requested_models:
                         raise ValueError('Saved model profile changed during confirmation. Review and confirm again.')
                 options = {"attempts": attempts}
+                if automatic is not None:
+                    self._check_automatic_start(automatic)
+                    options['start_guard'] = lambda: self._automatic_spawn(automatic)
                 if action == "start" and auto_push:
                     options["auto_push"] = True
                 result = getattr(self._controller, action)(**options)
@@ -730,10 +747,18 @@ class Bridge:
         return self._launch("start", attempts, auto_push)
 
     def start_audit(self, model="", goal=""):
+        # Install the new session ticket before waiting for the bridge lock so
+        # Stop during that wait cannot be lost by replacing its cancelled event.
+        with self._auto_spawn_lock:
+            self._auto_cancel.set()
+            cancel = threading.Event()
+            self._auto_cancel = cancel
         if not self._launch_lock.acquire(blocking=False):
             return {"ok": False, "error": "A launch confirmation is already in progress."}
         try:
             with self._lock:
+                context = None
+                context_error = None
                 if self._dialogs is None:
                     raise ValueError("Audit launch requires native confirmation; dialogs are unavailable.")
                 if not isinstance(model, str) or not model.strip():
@@ -743,16 +768,44 @@ class Bridge:
                 paths = self._controller.selected_paths()
                 message = (f"Start one read-only plan audit?\nRepository: {paths['repo']}\nPlan: {paths['plan']}"
                            f"\nAudit model: {model}\nReasoning: High\nGoal: {goal}"
-                           "\nNo implementation will start. Logs and the one-shot ledger stay outside the target."
+                           "\nAfter verified approval and audit completion, Start will request native confirmation."
+                           "\nLogs and the one-shot ledger stay outside the target."
                            "\nClosing the window leaves the runner alive. Failed or uncertain calls cannot be repeated.")
                 if self._dialogs.confirm(message) is not True:
                     return {"ok": False, "cancelled": True, "error": "Audit launch cancelled."}
                 self._configured(audit_model=model, goal=goal)
                 if getattr(self._controller, 'configuration', None) != requested_profile:
                     raise ValueError('Model configuration changed during confirmation. Review and confirm again.')
+                if hasattr(self._controller, 'automatic_audit_context'):
+                    try:
+                        context = self._controller.automatic_audit_context()
+                    except Exception as exc:
+                        context_error = str(exc)
                 result = self._controller.start_audit(model=model, goal=goal)
                 if self._controller.logs is not None:
                     self._root = self._controller.logs
+                self._automatic_start = None
+                self._automatic_notice = None
+                if (result.get('ok') is True and not result.get('reused')
+                        and getattr(self._controller, 'process', None) is not None
+                        and hasattr(self._controller, 'automatic_audit_context')):
+                    try:
+                        if result.get('error') or self._controller._launch_uncertain:
+                            raise ValueError('Audit launch status is uncertain. Inspect saved logs.')
+                        if context is None:
+                            raise ValueError(context_error or 'Saved audit inputs unavailable.')
+                        if self._controller.automatic_audit_context() != context:
+                            raise ValueError('Audit inputs changed during launch.')
+                        intent = self._controller.logs / 'desktop-audit.json'
+                        saved_intent = json.loads(intent.read_text(encoding='utf-8'))
+                        if (saved_intent['identity'] != context['identity']
+                                or saved_intent['configuration'] != context['configuration']):
+                            raise ValueError('Audit inputs changed during launch.')
+                        self._automatic_start = dict(context=context, cancel=cancel,
+                            controller=self._controller, logs=self._controller.logs,
+                            process=self._controller.process, intent=saved_intent)
+                    except Exception as exc:
+                        self._automatic_notice = 'Automatic Start disabled: ' + str(exc)
                 return result
         except Exception as exc:
             return self._failure(exc)
@@ -760,6 +813,8 @@ class Bridge:
             self._launch_lock.release()
 
     def stop_after_task(self, expected):
+        # Do this before waiting for a native confirmation holding _lock.
+        self._cancel_automatic_start()
         with self._lock:
             try:
                 return self._controller.stop_after_task(expected)
@@ -768,6 +823,75 @@ class Bridge:
 
     def resume(self, attempts=3):
         return self._launch("resume", attempts)
+
+    def _cancel_automatic_start(self):
+        # Lock order: release this lock before acquiring the bridge/controller
+        # locks. The launch path holds those locks when it reaches Popen.
+        with self._auto_spawn_lock:
+            self._auto_cancel.set()
+
+    @contextmanager
+    def _automatic_spawn(self, ticket):
+        # Input verification can be slow; Stop remains responsive throughout it.
+        self._check_automatic_start(ticket, spawning=True)
+        with self._auto_spawn_lock:
+            if ticket['cancel'].is_set():
+                raise ValueError('Automatic Start cancelled before launch.')
+            # Cancellation and the Popen decision share one critical section.
+            # A Stop ordered after spawn still follows ordinary safe-stop gates.
+            yield
+
+    def _check_automatic_start(self, ticket, *, spawning=False):
+        c = self._controller
+        if (ticket['cancel'].is_set() or c is not ticket['controller']
+                or (not spawning and c.logs != ticket['logs'])):
+            raise ValueError('Automatic Start cancelled. Use Start after reviewing the selected inputs.')
+        if c.automatic_audit_context() != ticket['context']:
+            raise ValueError('Audit inputs or saved configuration changed. Review before Start.')
+        intent = json.loads((ticket['logs'] / 'desktop-audit.json').read_text(encoding='utf-8'))
+        if intent != ticket['intent']:
+            raise ValueError('Audit launch record changed. Inspect saved logs before Start.')
+        if ticket['cancel'].is_set():
+            raise ValueError('Automatic Start cancelled during input verification.')
+
+    def _advance_automatic_start(self):
+        """Polling recovers lost UI callbacks; a consumed ticket is never retried."""
+        ticket = self._automatic_start
+        if ticket is None:
+            return
+        try:
+            self._check_automatic_start(ticket)
+            status = self._controller.job_status()
+            if (status.get('uncertain') or status.get('stop_requested') or status.get('error')
+                    or status.get('outcome') in {'failed', 'stopped', 'cancelled'}):
+                raise ValueError('Audit activity or cleanup is uncertain, or Stop was requested.')
+            code = ticket['process'].poll()
+            if code is None:
+                if self._controller.process is not ticket['process']:
+                    raise ValueError('Tracked audit process changed.')
+                return
+            if type(code) is not int or code != 0 or status.get('exit_code') != 0:
+                raise ValueError('Audit process did not complete successfully. Inspect audit logs.')
+            if status.get('active') is not False:
+                raise ValueError('Another job is active. Review before Start.')
+            approval = self._controller.audit_status()
+            if (approval.get('status') != 'APPROVE' or approval.get('verified') is not True
+                    or approval.get('start_approved') is not True
+                    or approval.get('identity') != ticket['context']['identity']
+                    or approval.get('directory') != ticket['intent']['directory']):
+                raise ValueError(approval.get('error') or 'Audit did not provide verified APPROVE evidence.')
+            self._automatic_start = None
+            if not self._launch_lock.acquire(blocking=False):
+                raise ValueError('A manual launch is already in progress. Automatic Start cancelled.')
+            try:
+                result = self._confirmed_launch('start', ticket['context']['saved']['profile']['attempts'],
+                                                automatic=ticket)
+                self._automatic_notice = result.get('error') if not result.get('ok') else None
+            finally:
+                self._launch_lock.release()
+        except Exception as exc:
+            self._automatic_start = None
+            self._automatic_notice = 'Automatic Start disabled: ' + str(exc)
 
     def _audit_export_root(self):
         if self._root:
@@ -864,7 +988,10 @@ class Bridge:
 
     def snapshot(self):
         with self._lock:
+            self._advance_automatic_start()
             status = self.job_status()
+            if self._automatic_notice:
+                status['selection_error'] = self._automatic_notice
             try:
                 data = read_run(self._root) if self._root else {"root":"", "exists":False, "state":None, "state_error":"Ready. Select a project and task plan, or open an existing run for inspection.", "events":[], "event_errors":[], "empty":True}
             except Exception as exc:
