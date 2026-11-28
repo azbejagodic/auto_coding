@@ -23,6 +23,12 @@ def directory_identity(root):
 
 def redact_export(text):
     """Conservative credential redaction for exported, already permitted text."""
+    # Quoted values can contain escaped quotes/newlines; redact the entire value
+    # before applying the line-oriented fallback used by ordinary CLI output.
+    text = re.sub(r'(?i)("[^"\r\n]*(?:token|password|secret|api[_-]?key|authorization|credential|private[_-]?key|prompt|environment|input[_-]?mapping)[^"\r\n]*"\s*:\s*)"(?:\\.|[^"\\])*"',
+                  r'\1"[redacted]"', text)
+    text = re.sub(r'''(?i)(\b[\w-]*(?:token|password|secret|api[_-]?key|authorization|credential|private[_-]?key|prompt|environment|input[_-]?mapping)[\w-]*["\s]*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')''',
+                  r'\1"[redacted]"', text)
     text = re.sub(r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)",
                   "[redacted private key]", text, flags=re.S)
     text = re.sub(r"(?i)\b(?:sk-[\w-]+|gh[pousr]_[\w]+|github_pat_[\w]+|AKIA[A-Z0-9]{16})\b",

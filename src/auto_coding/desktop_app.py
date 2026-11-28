@@ -895,6 +895,11 @@ class Bridge:
 
     def _audit_export_root(self):
         if self._root:
+            # A stopped/failed saved audit can have diagnostics but no report.
+            if self._root.parent.name == '02_Audit':
+                from auto_coding.diagnostic_export import originating_batch
+                if originating_batch(self._root) is not None:
+                    return self._root
             for root in (self._root, self._root / 'audit'):
                 if (root / 'audit-evidence.json').exists():
                     return root
@@ -922,11 +927,19 @@ class Bridge:
     def _download(self, kind):
         with self._lock:
             try:
-                if self._dialogs is None:
-                    raise ValueError('Native Save As is unavailable.')
                 root = self._audit_export_root() if kind == 'audit' else self._root
                 if root is None:
                     raise ValueError('No run selected. Open run logs first.')
+                from auto_coding.diagnostic_export import originating_batch, export_diagnostics
+                selected = self.selected_paths()
+                forbidden = (selected['repo'],) if selected.get('repo') else ()
+                if originating_batch(root, forbidden) is not None:
+                    job = self.job_status()
+                    destination = export_diagnostics(root, kind, forbidden=forbidden,
+                        active=bool(job.get('active') or job.get('uncertain')))
+                    return {'ok': True, 'message': f'Download saved: {destination}', 'path': str(destination)}
+                if self._dialogs is None:
+                    raise ValueError('Native Save As is unavailable.')
                 identity = directory_identity(root)
                 selected = self.selected_paths()
                 build = lambda: (export_audit(root) if kind == 'audit' else
@@ -998,7 +1011,10 @@ class Bridge:
                 data = {"root": str(self._root), "exists": False, "state": None,
                         "state_error": str(exc), "events": [], "event_errors": [], "empty": True}
             try:
-                export_audit(self._audit_export_root(), diagnostics=False)
+                audit_root = self._audit_export_root()
+                from auto_coding.diagnostic_export import originating_batch
+                if originating_batch(audit_root) is None:
+                    export_audit(audit_root, diagnostics=False)
                 status['audit_export_available'] = True
             except Exception:
                 status['audit_export_available'] = False
