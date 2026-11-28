@@ -148,8 +148,8 @@ cursor = None
 for page in range(10):
     models = request({"id":3+page,"method":"model/list","params":{"cursor":cursor,"limit":100}})
     for model in models["data"]:
-        if model.get("model") == profile and any(
-                effort.get("reasoningEffort") == "high" for effort in model.get("supportedReasoningEfforts", [])):
+        if model.get("model") == profile[0] and any(
+                effort.get("reasoningEffort") == profile[1] for effort in model.get("supportedReasoningEfforts", [])):
             supported = True
     cursor = models.get("nextCursor")
     if not cursor: break
@@ -158,8 +158,10 @@ print(json.dumps({"authenticated":account.get("account") is not None,"supported"
 '''
 
 
-def check_audit_model(model, repo):
-    """Check local authentication and advertised High support without a model call."""
+def check_audit_model(model, repo, *, effort="high"):
+    """Check authentication and selected reasoning support without a model call."""
+    from auto_coding.plan_audit import validate_effort
+    validate_effort(effort)
     executable = shutil.which("codex")
     if not executable:
         raise ReviewerEnvironmentError("Audit requires an authenticated local Codex CLI")
@@ -168,7 +170,7 @@ def check_audit_model(model, repo):
     environment.pop("PYTHONHOME", None)
     environment["PYTHONPATH"] = trusted
     result = bounded_run([sys.executable, "-B", "-c", _AUDIT_MODEL_CLIENT,
-                          json.dumps([[executable, "app-server", "--strict-config"], str(repo), model])],
+                          json.dumps([[executable, "app-server", "--strict-config"], str(repo), [model, effort]])],
                          cwd=trusted, env=environment, capture_output=True, text=True, timeout=40)
     if result.returncode:
         raise ReviewerEnvironmentError("Could not verify audit model/authentication configuration; check local Codex CLI configuration before launching")
@@ -177,7 +179,7 @@ def check_audit_model(model, repo):
         if value.get("authenticated") is not True:
             raise ReviewerEnvironmentError("Audit requires local Codex CLI authentication; sign in before launching")
         if value.get("supported") is not True:
-            raise ReviewerEnvironmentError("Configured audit model is unavailable or does not support High reasoning")
+            raise ReviewerEnvironmentError(f"Configured audit model is unavailable or does not support {effort.capitalize()} reasoning")
     except (ValueError, TypeError, AttributeError) as exc:
         if isinstance(exc, ReviewerEnvironmentError):
             raise

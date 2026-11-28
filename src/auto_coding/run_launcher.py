@@ -66,10 +66,14 @@ def launch_runner(state, *, repo, plan, logs, attempts, resume=False, publicatio
                          '--reasoning-' + role, model_options['effort_' + role]])
     argv.append(str(plan))
     if audit_options is not None:
-        argv = [sys.executable, "-B", "-m", "auto_coding.simple_run", "audit",
+        argv = [sys.executable, "-B", "-m", "auto_coding.simple_run", "audit-correct" if audit_options.get("correction") else "audit",
                 "--repo", str(repo), "--logs", str(audit_options["directory"]),
                 "--audit-model", audit_options["model"], "--audit-goal", audit_options["goal"],
+                "--audit-effort", audit_options.get("reasoning", "high"),
                 "--timeout", str(audit_options["timeout"]), str(plan)]
+        if audit_options.get("correction"):
+            argv.extend(["--audit-batch", str(audit_options["batch"]),
+                         "--audit-authorization", str(logs / "desktop-audit.json")])
     reservation = None
     spawned = False
     try:

@@ -361,7 +361,7 @@ class DesktopBridgeTests(unittest.TestCase):
     def test_public_bridge_surface_contains_only_scoped_methods(self):
         self.assertEqual({name for name in dir(self.bridge) if not name.startswith("_")},
                          {"select_repo", "select_plan", "open_run", "selected_paths",
-                          "job_status", "download_audit", "download_logs", "start", "start_audit", "resume", "stop_after_task", "snapshot", "evidence",
+                          "start_correcting_audit", "accept_corrected_plan", "job_status", "download_audit", "download_logs", "start", "start_audit", "resume", "stop_after_task", "snapshot", "evidence",
                           "connect_github", "github_repositories", "github_branches",
                           "create_github_branch", "checkout_github_branch", "fetch_github", "push_approved_commits",
                           "refresh_models", "apply_configuration", "discover_models", "save_model_preferences", "choose_batch_parent",
@@ -611,6 +611,7 @@ class DurableAuditBridgeTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch('auto_coding.desktop_control.load_catalog', return_value=catalog_fixture()))
         from auto_coding import plan_audit, simple_run
+        self.enterContext(patch.dict(os.environ, {'AUTOCODING_FINAL_TEST_BACKEND': 'mxc'}))
         self.audit, self.engine = plan_audit, simple_run
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

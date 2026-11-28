@@ -707,7 +707,7 @@ class DesktopAuditTests(unittest.TestCase):
         self.assertEqual(argv, [__import__('sys').executable, '-B', '-m', 'auto_coding.simple_run',
             'audit', '--repo', str(self.fixture.repo), '--logs', str(self.controller.logs / 'audit'),
             '--audit-model', 'fake-audit-model', '--audit-goal', 'Complete the goal',
-            '--timeout', '300', str(self.fixture.plan)])
+            '--audit-effort', 'high', '--timeout', '300', str(self.fixture.plan)])
         self.assertFalse(options['shell'])
         self.assertEqual(options['env']['PYTHONPATH'], str(Path(__file__).resolve().parents[1] / 'src'))
         saved = json.loads((self.controller.logs / 'desktop-audit.json').read_text())

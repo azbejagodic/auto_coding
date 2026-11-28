@@ -88,7 +88,7 @@ select{min-width:0;max-width:100%}
 <hr class="section-divider">
 <section aria-labelledby="models-title"><div class="section-heading"><h2 id="models-title">Models &amp; Reasoning</h2><button id="save-models" class="save-button" aria-label="Save Models &amp; Reasoning"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 3h14l3 3v15H3V3zM7 3v6h10V3M7 21v-8h10v8"/></svg>Save</button></div>
 <div class="model-grid">
-<div class="model-column"><h3>Plan Audit</h3><label for="audit-model">Model</label><select id="audit-model"></select><label for="effort-audit">Reasoning</label><select id="effort-audit" disabled><option value="high">high</option></select></div>
+<div class="model-column"><h3>Plan Audit</h3><label for="audit-model">Model</label><select id="audit-model"></select><label for="effort-audit">Reasoning</label><select id="effort-audit"><option value="high">high</option></select></div>
 <div class="model-column"><h3>Codex A</h3><label for="model-a">Model</label><select id="model-a"></select><label for="effort-a">Reasoning</label><select id="effort-a"></select></div>
 <div class="model-column"><h3>Codex B</h3><label for="model-b">Model</label><select id="model-b"></select><label for="effort-b">Reasoning</label><select id="effort-b"></select></div>
 </div>
@@ -114,12 +114,12 @@ function navigate(page) {
 }
 function configure() { navigate('configuration'); }
 function dirtyConfiguration() { configurationDirty = true; get('configuration-readiness').textContent = 'Unsaved model choices. Use Save in Models & Reasoning before launching.'; updateControls(); }
-function profile() { return {model_audit:get('audit-model').value, model_a:get('model-a').value,
+function profile() { return {model_audit:get('audit-model').value, effort_audit:get('effort-audit').value, model_a:get('model-a').value,
   model_b:get('model-b').value, effort_a:get('effort-a').value, effort_b:get('effort-b').value,
   attempts:latest?.controller?.configuration?.attempts ?? 3, goal:latest?.controller?.configuration?.goal ?? ''}; }
-function preferences() { const p = profile(); return {model_audit:p.model_audit, effort_audit:'high', model_a:p.model_a, effort_a:p.effort_a, model_b:p.model_b, effort_b:p.effort_b}; }
+function preferences() { const p = profile(); return {model_audit:p.model_audit, effort_audit:p.effort_audit, model_a:p.model_a, effort_a:p.effort_a, model_b:p.model_b, effort_b:p.effort_b}; }
 function modelEfforts(role, selected, restoring = false) {
-  const model = (latest?.controller?.models || []).find(m => m.model === get('model-' + role).value);
+  const model = (latest?.controller?.models || []).find(m => m.model === get(role === 'audit' ? 'audit-model' : 'model-' + role).value);
   const list = get('effort-' + role); list.replaceChildren();
   (model?.efforts || []).forEach(e => { const option = el('option', e); option.value = e; list.append(option); });
   if (restoring && (!selected || !model?.efforts.includes(selected))) {
@@ -139,26 +139,26 @@ function renderConfiguration(c) {
   }
   const signature = JSON.stringify([c.models, c.configuration, c.model_preferences]);
   if (signature !== configurationSignature) {
-    const savedModels = c.model_preferences ? Object.fromEntries(['model_audit','model_a','model_b','effort_a','effort_b'].map(key => [key, c.model_preferences[key] || ''])) : {};
+    const savedModels = c.model_preferences ? Object.fromEntries(['model_audit','effort_audit','model_a','model_b','effort_a','effort_b'].map(key => [key, c.model_preferences[key] || ''])) : {};
     const p = configurationDirty ? profile() : {...(c.configuration || {}), ...savedModels};
-    if (c.model_preferences && c.configuration && ['model_audit','model_a','model_b','effort_a','effort_b'].some(key => c.model_preferences[key] !== c.configuration[key])) configurationDirty = true;
+    if (c.model_preferences && c.configuration && ['model_audit','effort_audit','model_a','model_b','effort_a','effort_b'].some(key => c.model_preferences[key] !== c.configuration[key])) configurationDirty = true;
     ['audit','a','b'].forEach(role => {
       const list = get(role === 'audit' ? 'audit-model' : 'model-' + role);
       const selected = p['model_' + role] || '';
       list.replaceChildren(); const placeholder = el('option', selected ? 'Review selection: ' + selected : 'Choose model'); placeholder.value = ''; list.append(placeholder);
-      (c.models || []).filter(m => role !== 'audit' || m.efforts.includes('high')).forEach(m => {
+      (c.models || []).forEach(m => {
         const option = el('option', m.displayName + ' (' + m.model + ')'); option.value = m.model; list.append(option);
       });
-      list.value = (c.models || []).some(m => m.model === selected && (role !== 'audit' || m.efforts.includes('high'))) ? selected : '';
+      list.value = (c.models || []).some(m => m.model === selected) ? selected : '';
     });
-    ['a','b'].forEach(role => modelEfforts(role, p['effort_' + role], true));
+    ['audit','a','b'].forEach(role => modelEfforts(role, p['effort_' + role], true));
     configurationSignature = signature;
   }
   get('configuration-readiness').textContent = configurationDirty ? 'Unsaved model choices. Use Save in Models & Reasoning before launching.' : c.configuration_reason || 'Configuration required.';
   get('model-preferences-status').textContent = c.preferences_error || '';
   get('catalog-status').textContent = (c.catalog_error ? c.catalog_error + ' Authenticate the local Codex CLI and restart the application to retry discovery.' : '') || ((c.models || []).length ? '' : 'Discovering models. If unavailable, authenticate the local Codex CLI and restart the application.');
 }
-const controls = ['choose-batch-parent','batch-name','create-batch','save-batch','browse-plan','audit-model','model-a','model-b','effort-a','effort-b','save-models'];
+const controls = ['choose-batch-parent','batch-name','create-batch','save-batch','browse-plan','audit-model','effort-audit','model-a','model-b','effort-a','effort-b','save-models'];
 function jsonPlan() { return typeof latest?.controller?.plan === 'string' && /\.json$/i.test(latest.controller.plan); }
 function resumable() { return jsonPlan() && latest?.controller?.resume_ready === true; }
 function approved() {
@@ -321,7 +321,8 @@ get('choose-batch-parent').onclick = () => workspaceAction('choose_batch_parent'
 get('create-batch').onclick = () => workspaceAction('create_batch', [get('batch-parent').value, get('batch-name').value], 'create-batch');
 get('batch-name').oninput = () => { selectedBatch = ''; };
 get('save-batch').onclick = () => workspaceAction('save_batch', [get('batch-parent').value, selectedBatch || get('batch-parent').value + '/' + get('batch-name').value], 'save-batch');
-get('audit-model').onchange = dirtyConfiguration;
+get('audit-model').onchange = () => { modelEfforts('audit'); dirtyConfiguration(); };
+get('effort-audit').onchange = dirtyConfiguration;
 ['a','b'].forEach(role => {
   get('model-' + role).onchange = () => { modelEfforts(role); dirtyConfiguration(); };
   get('effort-' + role).onchange = dirtyConfiguration;
@@ -747,7 +748,7 @@ class Bridge:
     def start(self, attempts=3, auto_push=False):
         return self._launch("start", attempts, auto_push)
 
-    def start_audit(self, model="", goal=""):
+    def start_audit(self, model="", goal="", *, correction=False):
         # Install the new session ticket before waiting for the bridge lock so
         # Stop during that wait cannot be lost by replacing its cancelled event.
         with self._auto_spawn_lock:
@@ -763,15 +764,15 @@ class Bridge:
                 if self._dialogs is None:
                     raise ValueError("Audit launch requires native confirmation; dialogs are unavailable.")
                 if not isinstance(model, str) or not model.strip():
-                    raise ValueError("Configure an explicit audit model supporting High reasoning first.")
+                    raise ValueError("Configure an explicit audit model and supported reasoning first.")
                 self._configured(audit_model=model, goal=goal)
                 requested_profile = dict(self._controller.configuration) if getattr(self._controller, 'configuration', None) else None
                 paths = self._controller.selected_paths()
-                message = (f"Start one read-only plan audit?\nRepository: {paths['repo']}\nPlan: {paths['plan']}"
-                           f"\nAudit model: {model}\nReasoning: High\nGoal: {goal}"
+                message = (f"Start {'bounded correcting' if correction else 'one read-only'} plan audit?\nRepository: {paths['repo']}\nPlan: {paths['plan']}"
+                           f"\nAudit model: {model}\nReasoning: {(requested_profile or {}).get('effort_audit', 'high').capitalize()}\nGoal: {goal}"
                            "\nAfter verified approval and audit completion, Start will request native confirmation."
-                           "\nLogs and the one-shot ledger stay outside the target."
-                           "\nClosing the window leaves the runner alive. Failed or uncertain calls cannot be repeated.")
+                           + ("\nAt most five rewrite attempts, each followed by independent audit. Only bounded JSON clarifications are permitted. Use Accept Corrected Plan then Start after approval." if correction else "\nLogs and the one-shot ledger stay outside the target.")
+                           + "\nClosing the window leaves the runner alive. Failed or uncertain calls cannot be repeated.")
                 if self._dialogs.confirm(message) is not True:
                     return {"ok": False, "cancelled": True, "error": "Audit launch cancelled."}
                 self._configured(audit_model=model, goal=goal)
@@ -782,12 +783,12 @@ class Bridge:
                         context = self._controller.automatic_audit_context()
                     except Exception as exc:
                         context_error = str(exc)
-                result = self._controller.start_audit(model=model, goal=goal)
+                result = (self._controller.start_correcting_audit if correction else self._controller.start_audit)(model=model, goal=goal)
                 if self._controller.logs is not None:
                     self._root = self._controller.logs
                 self._automatic_start = None
                 self._automatic_notice = None
-                if (result.get('ok') is True and not result.get('reused')
+                if (not correction and result.get('ok') is True and not result.get('reused')
                         and getattr(self._controller, 'process', None) is not None
                         and hasattr(self._controller, 'automatic_audit_context')):
                     try:
@@ -812,6 +813,17 @@ class Bridge:
             return self._failure(exc)
         finally:
             self._launch_lock.release()
+
+    def start_correcting_audit(self, model="", goal=""):
+        return self.start_audit(model, goal, correction=True)
+
+    def accept_corrected_plan(self):
+        self._cancel_automatic_start()
+        with self._lock:
+            result = self._controller.accept_corrected_plan()
+            if result.get('ok'):
+                self._root = self._controller.logs
+            return result
 
     def stop_after_task(self, expected):
         # Do this before waiting for a native confirmation holding _lock.

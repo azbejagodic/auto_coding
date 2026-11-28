@@ -21,7 +21,7 @@ def configure_fixture(controller, audit='fixture-auditor'):
     """Represent previously applied settings without IO in legacy safety fixtures."""
     controller.catalog = catalog_fixture()
     controller.catalog_error = None
-    controller.configuration = dict(model_audit=audit, model_a='fixture-a', model_b='fixture-b',
+    controller.configuration = dict(model_audit=audit, effort_audit='high', model_a='fixture-a', model_b='fixture-b',
                                     effort_a='medium', effort_b='high', attempts=3, goal='')
     controller._configuration_identity = controller.configuration_identity()
     return dict(controller.configuration)
@@ -83,7 +83,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs['timeout'], 40)
         self.assertEqual(run.call_args.kwargs['env']['PYTHONPATH'], run.call_args.kwargs['cwd'])
 
-    def test_audit_high_is_mandatory_and_unsupported_efforts_ids_are_rejected(self):
+    def test_audit_effort_capability_and_unsupported_efforts_ids_are_rejected(self):
         profile = dict(model_audit='fixture-auditor', model_a='fixture-a', model_b='fixture-b',
                        effort_a='medium', effort_b='high', attempts=3, goal='')
         for key, value in [('effort_a', 'xhigh'), ('model_b', 'imagined'), ('model_a', []), ('attempts', True),
@@ -92,6 +92,7 @@ class CatalogTests(unittest.TestCase):
                 model_catalog.validate_profile(dict(profile, **{key: value}), catalog_fixture())
         models = catalog_fixture()
         models[1]['efforts'] = ['low']
+        self.assertEqual(model_catalog.validate_profile(dict(profile, effort_audit='low'), models)['effort_audit'], 'low')
         with self.assertRaises(ValueError):
             model_catalog.validate_profile(profile, models)
 
@@ -114,6 +115,20 @@ class ConfigurationTests(unittest.TestCase):
         self.profile = configure_fixture(self.controller)
         self.controller.configuration = None
         self.bridge = Bridge(controller=self.controller, dialogs=Mock())
+
+    def test_implicit_high_migrates_explicitly_then_nonhigh_profile_survives_restart(self):
+        legacy = {key: value for key, value in self.profile.items() if key != 'effort_audit'}
+        self.assertTrue(self.controller.apply_configuration(legacy)['ok'])
+        self.assertEqual(json.loads(self.controller.settings_path.read_text())['profile']['effort_audit'], 'high')
+        selected = dict(self.profile, effort_audit='medium')
+        self.assertTrue(self.controller.apply_configuration(selected)['ok'])
+        reopened = DesktopController(self.controller.runs_dir)
+        reopened.repo, reopened.plan = self.repo, self.plan
+        with patch.object(reopened, 'preflight', return_value=self.check):
+            reopened.refresh_models()
+            reopened.load_configuration()
+        self.assertEqual(reopened.configuration['effort_audit'], 'medium')
+        self.assertEqual(reopened.model_preferences['effort_audit'], 'medium')
 
     def test_startup_discovery_is_async_without_refresh_or_live_coding(self):
         entered, release = threading.Event(), threading.Event()
@@ -172,7 +187,7 @@ class ConfigurationTests(unittest.TestCase):
         for effort in (None, 'high'):
             with self.subTest(effort=effort):
                 self.controller.preferences_path.unlink(missing_ok=True)
-                legacy = dict(self.profile)
+                legacy = {key: value for key, value in self.profile.items() if key != 'effort_audit'}
                 if effort is not None:
                     legacy['effort_audit'] = effort
                 original = json.dumps({'identity': {'repo': 'another-checkout'}, 'profile': legacy}).encode()
@@ -187,7 +202,7 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertIsNone(self.controller.preferences_error)
 
     def test_legacy_invalid_efforts_and_models_report_error_without_migration(self):
-        for changes in ({'effort_audit': 'low'}, {'effort_audit': None},
+        for changes in ({'effort_audit': 'unsupported'}, {'effort_audit': None},
                         {'model_a': 'retired'}, {'effort_b': 'future_unavailable'}):
             with self.subTest(changes=changes):
                 legacy = dict(self.profile, **changes)
@@ -220,12 +235,12 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(self.controller.preferences_path.read_bytes(), before)
             self.assertEqual(self.controller.model_preferences, preferences)
 
-    def test_six_preferences_are_atomic_on_failure_and_audit_high_is_enforced(self):
+    def test_six_preferences_are_atomic_on_failure_and_unsupported_audit_effort_is_rejected(self):
         preferences = model_catalog.model_preferences(self.profile)
         self.assertTrue(self.bridge.save_model_preferences(preferences)['ok'])
         path = self.controller.preferences_path
         original = path.read_bytes()
-        self.assertFalse(self.bridge.save_model_preferences(dict(preferences, effort_audit='low'))['ok'])
+        self.assertFalse(self.bridge.save_model_preferences(dict(preferences, effort_audit='unsupported'))['ok'])
         self.assertFalse(self.bridge.save_model_preferences({'model_a': 'fixture-a'})['ok'])
         collision = path.with_name('model-preferences-collision.tmp')
         collision.write_text('existing evidence')

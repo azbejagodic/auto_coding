@@ -45,7 +45,7 @@ const api = {
   choose_batch_parent: async () => ({ok:true, path:'C:/batches'}),
   create_batch: async (parent, name) => { calls.push(['create_batch', parent, name]); return {ok:true, path:parent + '/' + name}; },
   save_batch: async (parent, selected) => { calls.push(['save_batch', parent, selected]); data.controller.batch = {parent, selected, ready:true}; return {ok:true}; },
-  apply_configuration: async profile => { calls.push(['apply_configuration', profile]); data.controller.configuration_ready = true; data.controller.configuration = profile; data.controller.model_preferences = {model_audit:profile.model_audit, effort_audit:'high', model_a:profile.model_a, effort_a:profile.effort_a, model_b:profile.model_b, effort_b:profile.effort_b}; return {ok:true}; },
+  apply_configuration: async profile => { calls.push(['apply_configuration', profile]); data.controller.configuration_ready = true; data.controller.configuration = profile; data.controller.model_preferences = {model_audit:profile.model_audit, effort_audit:profile.effort_audit, model_a:profile.model_a, effort_a:profile.effort_a, model_b:profile.model_b, effort_b:profile.effort_b}; return {ok:true}; },
   snapshot: async () => { snapshotReads++; if (pendingSnapshot) await pendingSnapshot; if (failStatus) throw Error('status unavailable'); return structuredClone(data); },
   select_plan: async (...args) => { calls.push(['select_plan', ...args]); data.controller.plan = 'C:\\plans\\task.json'; data.controller.repo = 'C:/project'; data.controller.start_ready = true; return {ok:true}; },
   start: async (...args) => { calls.push(['start', ...args]); if (launchResult.ok) { data.controller.active = true; data.controller.logs = data.root = 'C:\\runs\\one'; data.exists = true; data.empty = false; } return launchResult; },
@@ -141,8 +141,10 @@ const click = async id => { await get(id).onclick(); await flush(); };
   assert(get('start-audit').disabled, 'Missing configuration locks audit');
   await click('nav-configuration');
   assert(!calls.some(call => call[0] === 'start_audit'));
-  assert.deepEqual(get('audit-model').children.map(n => n.value), ['', 'explicit-auditor', 'real-reviewer'], 'Audit filters models without High');
+  assert.deepEqual(get('audit-model').children.map(n => n.value), ['', 'explicit-auditor', 'real-fast', 'real-reviewer'], 'Audit offers every catalog model with its supported efforts');
   get('audit-model').value = 'explicit-auditor'; get('audit-model').onchange();
+  assert.deepEqual(get('effort-audit').children.map(n => n.value), ['low','high']);
+  get('effort-audit').value = 'low'; get('effort-audit').onchange();
   get('model-a').value = 'real-fast'; get('model-a').onchange();
   assert.equal(get('effort-a').value, 'minimal');
   assert.deepEqual(get('effort-a').children.map(n => n.value), ['minimal','medium']);
@@ -152,7 +154,8 @@ const click = async id => { await get(id).onclick(); await flush(); };
   get('model-b').value = 'real-reviewer'; get('model-b').onchange();
   get('effort-b').value = 'xhigh'; get('effort-b').onchange();
   await click('save-models');
-  assert.equal(data.controller.model_preferences.effort_audit, 'high');
+  assert.equal(data.controller.model_preferences.effort_audit, 'low');
+  assert.equal(data.controller.configuration.effort_audit, 'low', 'Visible non-High selection reaches authorization');
   assert.equal(data.controller.model_preferences.effort_b, 'xhigh');
   assert(data.controller.configuration_ready, 'Save binds choices through apply API for the selected plan');
   assert.equal(data.controller.configuration.effort_b, 'xhigh');

@@ -193,7 +193,7 @@ def verify_imported_plan(plan):
     if plan.parent.name != '01_Plans' or not plan.name.startswith('Plan_'):
         return  # Original CLI and desktop resume paths remain supported.
     safe_path(plan)
-    match = re.fullmatch(r'Plan_[0-9a-f]{32}_([0-9a-f]{64})\.(json|txt|md)', plan.name)
+    match = re.fullmatch(r'Plan_(?:(?:Original|Revision_[0-9]{3})_)?[0-9a-f]{32}_([0-9a-f]{64})\.(json|txt|md)', plan.name)
     from auto_coding.simple_run import load_tasks
     if not match or load_tasks(plan)[1] != match[1]:
         raise ValueError('Imported plan bytes changed. Select the source plan again and audit the new import.')

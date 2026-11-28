@@ -102,8 +102,6 @@ def model_preferences(profile):
 def validate_preferences(preferences, models):
     if not isinstance(preferences, dict) or set(preferences) != set(PREFERENCE_FIELDS):
         raise ValueError('Save all three model and reasoning selections together.')
-    if preferences['effort_audit'] != 'high':
-        raise ValueError('Plan Audit reasoning must be high. Review and save model preferences.')
     catalog = {m['model']: m for m in models}
     for role in ('audit', 'a', 'b'):
         model, effort = preferences['model_' + role], preferences['effort_' + role]
@@ -121,6 +119,7 @@ def validate_profile(profile, models):
         raise ValueError('Attempts must be a whole number from 1 to 10.')
     if not isinstance(profile.get('goal'), str) or len(profile['goal']) > 4000:
         raise ValueError('Audit goal must be at most 4000 characters.')
-    if set(profile) != {'model_audit', 'model_a', 'model_b', 'effort_a', 'effort_b', 'attempts', 'goal'}:
+    if set(profile) not in ({'model_audit', 'model_a', 'model_b', 'effort_a', 'effort_b', 'attempts', 'goal'},
+                            {'model_audit', 'effort_audit', 'model_a', 'model_b', 'effort_a', 'effort_b', 'attempts', 'goal'}):
         raise ValueError('Unsupported configuration fields.')
-    return dict(profile)
+    return dict(profile, effort_audit=profile.get("effort_audit", "high"))

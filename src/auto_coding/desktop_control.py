@@ -142,7 +142,7 @@ class DesktopController:
                 if not isinstance(legacy, dict):
                     raise ValueError('Invalid legacy model profile.')
                 preferences = model_preferences(legacy)
-                validate_profile({key: value for key, value in legacy.items() if key != 'effort_audit'}, self.catalog)
+                validate_profile(legacy, self.catalog)
             else:
                 self.model_preferences, self.preferences_error = None, None
                 return
@@ -285,7 +285,9 @@ class DesktopController:
                 raise ValueError('Settings must be outside source and target checkouts.')
             saved = read_settings(path)
             if saved['identity'] == self.configuration_identity():
-                self.configuration = saved['profile']
+                self.configuration = dict(saved['profile'], effort_audit=saved['profile'].get('effort_audit', 'high'))
+                if self.configuration != saved['profile']:
+                    write_settings(path, dict(saved, profile=self.configuration), forbidden=(SOURCE, self.repo))
                 self._configuration_identity = saved['identity']
         except (OSError, ValueError, KeyError, TypeError, PilotError):
             pass
@@ -438,7 +440,7 @@ class DesktopController:
         if check["clean"] is not True: raise ValueError("Working tree has staged or unstaged changes. Commit or discard them, then use a feature branch.")
 
     @serialized_launch
-    def start_audit(self, model: str, goal: str = "", timeout: int = 300) -> dict:
+    def start_audit(self, model: str, goal: str = "", timeout: int = 300, *, correction=False) -> dict:
         """Launch the CLI audit only. Its ledger remains the sole verdict authority."""
         with self._lock:
             try:
@@ -446,10 +448,20 @@ class DesktopController:
                 if status["active"] is not False or status["uncertain"]:
                     raise ValueError("A job is active or uncertain; inspect its logs before launching an audit.")
                 self._validate()
+                if self.configuration is not None and (model != self.configuration['model_audit'] or goal != self.configuration['goal']):
+                    raise ValueError('Audit must use the saved model and goal')
+                authorized_context = self.automatic_audit_context() if correction else None
                 tasks, _, identity, config = plan_audit.audit_inputs(
-                    simple_run, self.plan, self.repo, model=model, goal=goal, timeout=timeout,
+                    simple_run, self.plan, self.repo, model=model, effort=(self.configuration or {}).get("effort_audit", "high"), goal=goal, timeout=timeout,
                     controller_tests=False)
                 ledger = plan_audit.ledger_path(self.repo, identity)
+                if correction:
+                    from auto_coding.plan_repair import session_ledger
+                    self._require_batch()
+                    if not self._batch_required:
+                        raise ValueError("Correction requires a saved batch")
+                    if session_ledger(self.repo, identity).exists():
+                        raise ValueError("Correction session already reserved; no replay or automatic recovery")
                 if ledger.exists():
                     prior = plan_audit.read_json(ledger)
                     if prior.get("status") != "completed":
@@ -465,7 +477,9 @@ class DesktopController:
                     raise ValueError("Application run storage must be outside the target repository.")
                 if self.repo == Path(simple_run.__file__).resolve().parents[2]:
                     raise ValueError("Select a separate target checkout; the live controller checkout cannot be audited.")
-                check_audit_model(model, self.repo)
+                check_audit_model(model, self.repo, effort=config["reasoning"])
+                if correction and self.automatic_audit_context() != authorized_context:
+                    raise ValueError("Correction configuration changed during preflight")
                 self.runs_dir.mkdir(parents=True, exist_ok=True)
                 # Stable launch intent prevents a second child even if the parent
                 # crashes before the CLI reserves its authoritative audit ledger.
@@ -476,12 +490,17 @@ class DesktopController:
                     raise ValueError(f"Audit launch already recorded; reopen {logs}. No automatic retry is allowed.") from None
                 self.logs = logs
                 simple_run.save_json(logs / "desktop-audit.json", {"identity": identity,
-                    "configuration": config, "directory": str(logs / "audit"),
-                    "model_profile": dict(self.configuration) if self.configuration else None})
+                    "configuration": config, "directory": str(logs / ("correction" if correction else "audit")),
+                    "model_profile": dict(self.configuration) if self.configuration else None,
+                    **({"correction": True, "settings_path": str(self.settings_path),
+                        "saved_settings": authorized_context["saved"],
+                        "batch_settings_path": str(self.batch.settings),
+                        "saved_batch_settings": read_settings(self.batch.settings)} if correction else {})})
                 self.process_history = []
                 self.exit_code = None
                 return launch_runner(self, repo=self.repo, plan=self.plan, logs=logs, attempts=1,
-                    audit_options=dict(config, directory=logs / "audit"), popen=Popen,
+                    audit_options=dict(config, directory=logs / ("correction" if correction else "audit"),
+                        **({"correction": True, "batch": self.batch.selected} if correction else {})), popen=Popen,
                     persist_metadata=self._metadata, reserve=reserve_job,
                     cancel=cancel_reservation, fail=self._fail)
             except (OSError, ValueError, KeyError, TypeError, PilotError) as exc:
@@ -492,6 +511,52 @@ class DesktopController:
                     preserve_process_uncertainty(self.repo, self.logs or self.runs_dir)
                     self._launch_uncertain = True
                 return self._fail(str(exc))
+
+    def start_correcting_audit(self, model: str, goal: str = "", timeout: int = 300):
+        """Explicit bounded correction API; legacy start_audit remains one-shot."""
+        return self.start_audit(model, goal, timeout, correction=True)
+
+    def accept_corrected_plan(self):
+        """Select only the exact validated revision, through ordinary Start gates.
+
+        This explicit action never launches on recovery or from a historical result.
+        """
+        with self._lock:
+            return self._accept_corrected_plan()
+
+    def _accept_corrected_plan(self):
+        try:
+            status = self.poll()
+            if status['active'] is not False or status['uncertain']:
+                raise ValueError('Correction process is active or uncertain')
+            intent = plan_audit.read_json(self.logs / 'desktop-audit.json')
+            if intent.get('correction') is not True or intent['model_profile'] != self.configuration:
+                raise ValueError('Correction configuration changed')
+            if read_settings(self.settings_path) != intent['saved_settings']:
+                raise ValueError('Saved correction configuration changed')
+            session = plan_audit.read_json(self.logs / 'correction' / 'session.json', limit=512 * 1024)
+            if (self.logs / 'correction-stop.json').exists() or (self.logs / 'correction' / 'STOP').exists():
+                raise ValueError('Correction Stop revoked approval')
+            if session['status'] != 'approved':
+                raise ValueError('Correction has no approved revision')
+            plan = safe_path(session['approved_plan'])
+            directory = safe_path(session['approved_audit'])
+            if (plan.parent != self.batch.selected / '01_Plans' or directory.parent != self.logs / 'correction'
+                    or plan != Path(session['revisions'][-1]['path'])):
+                raise ValueError('Approved revision destination changed')
+            tasks, fingerprint = load_tasks(plan)
+            plan_audit.authorize(simple_run, directory, self.repo, fingerprint, tasks,
+                session['identity']['verification_policy'], controller_tests=False)
+            # Preserve the frozen profile while rebinding only the exact approved plan.
+            self.plan = plan
+            identity = self.configuration_identity()
+            write_settings(self.settings_path, {'identity': identity, 'profile': self.configuration},
+                           forbidden=(SOURCE, self.repo))
+            self._configuration_identity = identity
+            self.logs = directory
+            return {'ok': True, 'plan': str(plan), 'audit': self.audit_status()}
+        except (OSError, ValueError, KeyError, TypeError, PilotError) as exc:
+            return self._fail(str(exc))
 
     def automatic_audit_context(self):
         """Snapshot saved inputs for a session-only automatic Start ticket.
@@ -515,7 +580,7 @@ class DesktopController:
             raise ValueError('Saved configuration changed; review and apply configuration.')
         _, _, identity, config = plan_audit.audit_inputs(
             simple_run, self.plan, self.repo, model=self.configuration['model_audit'],
-            goal=self.configuration['goal'], controller_tests=False)
+            effort=self.configuration.get('effort_audit', 'high'), goal=self.configuration['goal'], controller_tests=False)
         return {'identity': identity, 'configuration': config,
                 'saved': saved, 'batch': str(self.batch.selected), 'batch_id': batch['id'],
                 'plan': str(self.plan), 'runs': str(self.runs_dir)}
@@ -555,9 +620,14 @@ class DesktopController:
                             directory=state["plan_audit"]["directory"], scope="resume")
             if self.logs and (self.logs / "audit-evidence.json").exists():
                 directory = self.logs
-                result["identity"] = plan_audit.read_json(directory / "audit-evidence.json")["identity"]
+                result["identity"] = plan_audit.read_json(directory / "audit-evidence.json", limit=512 * 1024)["identity"]
             elif intent and intent.exists():
                 saved = plan_audit.read_json(intent)
+                if saved.get('correction') is True:
+                    session_path = self.logs / 'correction' / 'session.json'
+                    session = plan_audit.read_json(session_path, limit=512 * 1024) if session_path.exists() else {'status': 'reserved'}
+                    return dict(result, status='Correction ' + session['status'], correction=session,
+                                audit_ready=False, directory=saved['directory'])
                 directory = Path(saved["directory"]).resolve()
                 if directory != self.logs / "audit":
                     raise ValueError("Audit directory differs from saved launch location")
@@ -593,6 +663,15 @@ class DesktopController:
             evidence, report = plan_audit.load_evidence(simple_run, directory, self.repo,
                 fingerprint, [task["id"] for task in tasks])
             result.update(identity=evidence["identity"], configuration=evidence["configuration"], report=report)
+            if self.configuration is not None:
+                if (evidence['configuration']['model'] != self.configuration['model_audit']
+                        or evidence['configuration']['reasoning'] != self.configuration.get('effort_audit', 'high')):
+                    raise ValueError('Approved audit model/reasoning differs from selected profile')
+                if 'correction_context' in evidence['configuration']:
+                    session = plan_audit.read_json(Path(evidence['configuration']['correction_context']['session']) / 'session.json', limit=512 * 1024)
+                    frozen = (session.get('authorization') or {}).get('model_profile')
+                    if frozen is not None and frozen != self.configuration:
+                        raise ValueError('Approved correction profile changed')
             if evidence["identity"] != identity or evidence["configuration"]["controller_tests"] is not False:
                 raise ValueError("Audit target or verification configuration changed; audit the revised inputs")
             audit_intent = launch_logs / 'desktop-audit.json'
@@ -813,6 +892,13 @@ class DesktopController:
         manifest = plan_audit.read_json(self.logs / 'run-manifest.json')
         if state.get('model_profile') != requested or manifest.get('model_profile') != requested:
             raise ValueError('Saved model profile differs from original run state/manifest authorization.')
+        binding = state.get('plan_audit')
+        if binding:
+            evidence = plan_audit.read_json(Path(binding['directory']) / 'audit-evidence.json', limit=512 * 1024)
+            if (plan_audit.digest(evidence) != binding['evidence_sha256']
+                    or evidence['configuration']['model'] != profile['model_audit']
+                    or evidence['configuration']['reasoning'] != profile.get('effort_audit', 'high')):
+                raise ValueError('Saved audit model/reasoning differs from original authorization')
         return profile
 
     def _read_metadata(self):
@@ -882,14 +968,48 @@ class DesktopController:
                 stop["stop_requested"] = stop_control.pending(self.logs) is not None
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 stop["stop_error"] = str(exc)
+        if self.logs and not state and (self.logs / 'desktop-audit.json').exists():
+            try:
+                intent = plan_audit.read_json(self.logs / 'desktop-audit.json')
+                if intent.get('correction') is True:
+                    stop['stop_identity'] = self._correction_stop_identity(intent)
+                    marker = self.logs / 'correction-stop.json'
+                    stop['stop_requested'] = marker.exists()
+                    if marker.exists() and plan_audit.read_json(marker) != stop['stop_identity']:
+                        raise ValueError('Correction Stop identity changed')
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                stop['stop_error'] = str(exc)
         return {**stop, "active": active, "uncertain": uncertain, "outcome": outcome,
                 "process_history": list(self.process_history),
                 "exit_code": self.exit_code, "error": self.error}
+
+    def _correction_stop_identity(self, intent):
+        return {'run_id': 'correction-' + plan_audit.digest(intent), 'generation': 0,
+                'logs': str(self.logs), 'repo': str(self.repo),
+                'plan_sha256': intent['identity']['plan_sha256']}
 
     def stop_after_task(self, expected) -> dict:
         with self._lock:
             try:
                 status = self.poll()
+                intent = self.logs / 'desktop-audit.json' if self.logs else None
+                if intent is not None and intent.exists() and plan_audit.read_json(intent).get('correction') is True:
+                    if status['active'] is False and not status['uncertain']:
+                        raise ValueError('No active correction to stop')
+                    binding = self._correction_stop_identity(plan_audit.read_json(intent))
+                    if expected != binding:
+                        raise ValueError('Selected correction changed; refresh before requesting Stop')
+                    marker = safe_path(self.logs / 'correction-stop.json')
+                    try:
+                        with marker.open('x', encoding='utf-8') as stream:
+                            json.dump(binding, stream)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                    except FileExistsError:
+                        pass
+                    if plan_audit.read_json(marker) != binding:
+                        raise ValueError('Correction Stop record changed')
+                    return {'ok': True, 'stop_requested': True, 'identity': binding}
                 # Unknown CLI activity may receive a cooperative request, but it
                 # never authorizes process cleanup, lock removal or resume.
                 if status["active"] is False and not status["uncertain"]:
@@ -936,7 +1056,7 @@ class DesktopController:
         # identity supplies only the target; select the exact plan for validation.
         if (self.logs / "audit-evidence.json").is_file():
             try:
-                evidence = plan_audit.read_json(self.logs / "audit-evidence.json")
+                evidence = plan_audit.read_json(self.logs / "audit-evidence.json", limit=512 * 1024)
                 self.repo = Path(evidence["identity"]["target"]["repo"])
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 return self._fail(f"Cannot load audit evidence: {exc}")

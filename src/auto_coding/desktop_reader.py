@@ -103,7 +103,7 @@ def export_audit(root, *, diagnostics=True):
         item = export_file(root, name)
         if not item['ok']:
             raise ValueError(f'{name}: {item["text"]}')
-    evidence = plan_audit.read_json(Path(root) / 'audit-evidence.json')
+    evidence = plan_audit.read_json(Path(root) / 'audit-evidence.json', limit=512 * 1024)
     report = plan_audit.read_json(Path(root) / 'audit-report.json')
     evidence, report = plan_audit.load_evidence(simple_run, root,
         Path(evidence['identity']['target']['repo']), evidence['identity']['plan_sha256'],

@@ -2388,6 +2388,12 @@ def _run(plan: Path, repo: Path, logs: Path, *, create_repo=False, resume=False,
             controller_tests = new_workflow_test_mode(plan, tasks, controller_tests)
         audit_binding = plan_audit.authorize(sys.modules[__name__], approved_audit, repo,
                                             plan_sha, tasks, requested_policy, controller_tests)
+        frozen = audit_binding.get('authorized_models')
+        if frozen is not None:
+            expected = {key: frozen[source] for key, source in [('model_a', 'model_a'), ('model_b', 'model_b'),
+                        ('reasoning_a', 'effort_a'), ('reasoning_b', 'effort_b')]}
+            if model_profile != expected:
+                raise PilotError('Implementation models differ from frozen correction authorization')
         timeline_path = logs / "events.jsonl"
         created = datetime.datetime.now(datetime.timezone.utc).isoformat()
         run_id = str(uuid.uuid4())
@@ -2768,20 +2774,32 @@ def git_clean_staged(repo: Path) -> bool:
 
 
 @managed_job
-def audit(plan: Path, repo: Path, logs: Path, *, model, timeout=300, goal="",
+def audit(plan: Path, repo: Path, logs: Path, *, model, effort="high", timeout=300, goal="",
           final_verification_config=None, controller_tests=None, execute: Callable = call):
     """Audit only; never enter the A/B execution loop."""
     try:
-        return plan_audit.audit(sys.modules[__name__], plan, repo, logs, model=model, timeout=timeout,
+        return plan_audit.audit(sys.modules[__name__], plan, repo, logs, model=model, effort=effort, timeout=timeout,
                                goal=goal, final_verification_config=final_verification_config,
                                controller_tests=controller_tests, execute=execute)
     except (ValueError, KeyError, TypeError) as exc:
         raise PilotError(f"Plan audit failed: {exc}") from exc
 
 
+
+@managed_job
+def audit_correct(plan, repo, logs, *, batch, model, effort="high", goal="", timeout=300,
+                  execute=call, authorization=None):
+    from auto_coding.plan_repair import correct
+    try:
+        return correct(sys.modules[__name__], plan, repo, logs, batch=batch, model=model,
+                       effort=effort, goal=goal, timeout=timeout, execute=execute, authorization=authorization)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise PilotError(f"Plan correction stopped: {exc}") from exc
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    action = argv.pop(0) if argv and argv[0] in {"audit", "start"} else "start"
+    action = argv.pop(0) if argv and argv[0] in {"audit", "audit-correct", "start"} else "start"
     parser = argparse.ArgumentParser(description="Simple Codex A/B coordinator (local checkpoints; explicit opt-in push)")
     parser.add_argument("plan", type=Path, help="TXT, MD, or simple JSON task file")
     parser.add_argument("--repo", required=True, type=Path, help="Git repository to modify")
@@ -2808,20 +2826,26 @@ def main(argv=None):
     parser.add_argument("--reasoning-a")
     parser.add_argument("--reasoning-b")
     parser.add_argument("--approved-audit", type=Path, help="Explicitly authorize starting with this APPROVE report directory")
-    parser.add_argument("--audit-model", help="Independent explicit model for the one-shot audit (High reasoning)")
+    parser.add_argument("--audit-model", help="Independent explicit model for the one-shot audit (selected reasoning)")
+    parser.add_argument("--audit-batch", type=Path, help="Saved batch for bounded pre-implementation correction")
+    parser.add_argument("--audit-authorization", type=Path, help="Frozen desktop correction authorization")
+    parser.add_argument("--audit-effort", default=None, help="Supported Plan Audit reasoning (legacy default: high)")
     parser.add_argument("--audit-goal", default="", help="Optional overall goal for the complete plan audit")
     parser.add_argument("--auto-push-repository", help="Explicitly enable auto-push to this GitHub OWNER/REPO")
     parser.add_argument("--auto-push-branch", help="Fixed origin feature branch for approved checkpoints")
     args = parser.parse_args(argv)
-    if action == "audit" and (not args.audit_model or args.resume or args.create_repo or args.approved_audit
+    if action in {"audit", "audit-correct"} and (not args.audit_model or args.resume or args.create_repo or args.approved_audit
                               or args.retry_review_once or args.auto_push_repository or args.auto_push_branch
                               or args.model_a or args.model_b or args.reasoning_a or args.reasoning_b or args.max_agent_calls is not None
                               or args.max_observed_tokens is not None):
         cancel_reservation(args.repo, os.environ.get("AUTOCODING_JOB_RESERVATION"))
         parser.error("audit requires --audit-model and excludes run, resume, publication and A/B model options")
-    if action != "audit" and (args.audit_model or args.audit_goal):
+    if action not in {"audit", "audit-correct"} and (args.audit_model or args.audit_goal or args.audit_effort is not None):
         cancel_reservation(args.repo, os.environ.get("AUTOCODING_JOB_RESERVATION"))
         parser.error("--audit-model and --audit-goal require the audit command")
+    if (action == "audit-correct") != (args.audit_batch is not None) or (args.audit_authorization is not None and action != "audit-correct"):
+        cancel_reservation(args.repo, os.environ.get("AUTOCODING_JOB_RESERVATION"))
+        parser.error("--audit-batch is required only with audit-correct; authorization is correction-only")
     if args.retry_review_once and not args.resume:
         cancel_reservation(args.repo, os.environ.get("AUTOCODING_JOB_RESERVATION"))
         parser.error("--retry-review-once requires --resume")
@@ -2849,8 +2873,14 @@ def main(argv=None):
             if not raw or len(raw) > MAX_PLAN:
                 raise PilotError("Final verification configuration must be nonempty and smaller than 512 KB")
             final_config = json.loads(raw.decode("utf-8-sig"))
+        if action == "audit-correct":
+            if final_config is not None or args.controller_tests is not None:
+                raise PilotError("Correction requires the complete inline verification policy and implementer testing")
+            return audit_correct(args.plan, args.repo, args.logs, batch=args.audit_batch,
+                model=args.audit_model, effort=args.audit_effort if args.audit_effort is not None else "high",
+                goal=args.audit_goal, timeout=min(args.timeout, 1800), authorization=args.audit_authorization)
         if action == "audit":
-            return audit(args.plan, args.repo, args.logs, model=args.audit_model, goal=args.audit_goal,
+            return audit(args.plan, args.repo, args.logs, model=args.audit_model, effort=args.audit_effort if args.audit_effort is not None else "high", goal=args.audit_goal,
                          timeout=min(args.timeout, 1800), final_verification_config=final_config,
                          controller_tests=args.controller_tests)
         return run(args.plan, args.repo, args.logs, create_repo=args.create_repo,

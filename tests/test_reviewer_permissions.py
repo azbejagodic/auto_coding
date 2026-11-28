@@ -177,6 +177,7 @@ class ReviewerPermissionsTests(unittest.TestCase):
 
 class ReviewerFlowTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {'AUTOCODING_FINAL_TEST_BACKEND': 'mxc'}))
         self.fixture = recovery.ReviewRecoveryTests("test_successful_a_tests_b_commit")
         self.fixture.setUp(); self.addCleanup(self.fixture.doCleanups)
 

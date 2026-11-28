@@ -50,6 +50,8 @@ TOKEN_METRIC = re.compile(r'(?:(?:input|output|total|cached|reasoning)(?:_tokens
 def originating_batch(root, forbidden=()):
     """Return the original validated batch, or None for the legacy workflow."""
     root = Path(root).absolute()
+    if root.parent.name == 'correction' and re.fullmatch(r'call-\d{3}', root.name):
+        root = root.parent.parent
     context = root.parent if root.name == 'audit' else root
     if context.parent.name not in ('02_Audit', '03_Runs'):
         return None
@@ -131,6 +133,12 @@ def _permitted(name):
                 return False
     except ValueError:
         return False
+    if parts[0] == 'correction':
+        if len(parts) == 2:
+            return (parts[1] in {'session.json', 'reservation.json', 'technical-rejection.json', 'events.jsonl', 'original-input.json'}
+                    or bool(re.fullmatch(r'(?:revision-\d{3}(?:-plan)?|call-\d{3}(?:-reservation)?)\.json', parts[1])))
+        if len(parts) == 3 and re.fullmatch(r'call-\d{3}', parts[1]):
+            return parts[2] in STANDARD or parts[2] == 'candidate-answer.json'
     if len(parts) == 2 and parts[0] == 'audit':
         return parts[1] in STANDARD
     if len(parts) == 1:
@@ -149,6 +157,9 @@ def export_diagnostics(root, kind, *, forbidden=(), active=False):
     identities before publication. A changing file is omitted during capture;
     later changes abort the export. No source evidence is ever written.
     """
+    root = Path(root)
+    if root.parent.name == 'correction' and re.fullmatch(r'call-\d{3}', root.name):
+        root = root.parent.parent
     if kind not in ('audit', 'run'):
         raise ValueError('Unknown diagnostic kind.')
     root = Path(root).absolute()
@@ -289,7 +300,7 @@ def export_diagnostics(root, kind, *, forbidden=(), active=False):
                         identity = value.get('identity', value)
                         # Retain only discovery metadata, never whole parsed records.
                         values[name] = dict(run_id=value.get('run_id'),
-                            plan_sha256=identity.get('plan_sha256') if isinstance(identity, dict) else None)
+                            plan_sha256=identity.get('plan_sha256') if isinstance(identity, dict) and not name.startswith('correction/') else None)
                         if name == 'state.json':
                             partial |= value.get('status') not in ('stopped', 'completed', 'failed')
                             verification = value.get('final_verification_result')
@@ -327,7 +338,8 @@ def export_diagnostics(root, kind, *, forbidden=(), active=False):
                             info = entry.stat(follow_symlinks=False)
                             if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
                                 raise ValueError('Linked/reparse evidence rejected.')
-                            if (level == 0 and (SANDBOX.fullmatch(entry.name) or entry.name == 'audit') or
+                            if (level == 0 and (SANDBOX.fullmatch(entry.name) or entry.name in {'audit', 'correction'}) or
+                                    level == 1 and prefix == 'correction/' and re.fullmatch(r'call-\d{3}', entry.name) or
                                     level == 1 and entry.name == 'results' and SANDBOX.fullmatch(prefix.rstrip('/'))):
                                 record(name, 'excluded', 'Container: only allowlisted diagnostic receipts included.')
                                 discover(Path(entry.path), name + '/', level + 1)
