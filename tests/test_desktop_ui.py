@@ -58,8 +58,8 @@ class DesktopUITests(unittest.TestCase):
         markup = Markup()
         markup.feed(HTML)
         self.assertEqual(markup.tags.count("main"), 1)
-        self.assertEqual(markup.tags.count("h1"), 2)
-        for tag in ("aside", "h3", "pre", "table", "progress"):
+        self.assertEqual(markup.tags.count("h1"), 1)
+        for tag in ("aside", "pre", "table", "progress"):
             self.assertNotIn(tag, markup.tags)
         for obsolete in ("nav-overview", "nav-tasks", "nav-logs", "advanced", "app",
                          "evidence-viewer", "resume", "header-state", "refresh"):
@@ -70,14 +70,38 @@ class DesktopUITests(unittest.TestCase):
             self.assertNotIn("configuration", ancestors)
             if name != "browse-plan":
                 self.assertIn("disabled", attrs)
-        for name in ("browse-project", "open-run", "export-evidence", "include-evidence", "audit-model", "audit-goal", "attempts",
-                     "github-branch", "auto-push", "push-approved"):
-            self.assertIn("configuration", markup.nodes[name][2])
+        for name in ("browse-project", "open-run", "export-evidence", "include-evidence", "audit-goal", "attempts",
+                     "github-branch", "auto-push", "push-approved", "refresh-models", "apply-configuration",
+                     "configuration-done", "batch-selected", "choose-batch", "configure-error"):
+            self.assertNotIn(name, markup.nodes)
+        for name in ('batch-parent', 'batch-name', 'choose-batch-parent', 'create-batch', 'save-batch',
+                     'audit-model', 'model-a', 'model-b', 'effort-a', 'effort-b', 'save-models'):
+            self.assertIn('configuration', markup.nodes[name][2])
+        self.assertIn('readonly', markup.nodes['batch-parent'][1])
+        self.assertNotIn('readonly', markup.nodes['batch-name'][1])
+        self.assertEqual(markup.nodes['save-batch'][1]['class'], 'save-button')
+        self.assertEqual(markup.nodes['save-models'][1]['class'], 'save-button')
+        def button_content(name):
+            return HTML.split('id="' + name + '"', 1)[1].split('>', 1)[1].split('</button>', 1)[0]
+        self.assertEqual(button_content('save-batch'), button_content('save-models'))
+        self.assertLess(HTML.index('id="nav-configuration"'), HTML.index('id="nav-dashboard"'))
+        self.assertEqual(markup.nodes['nav-configuration'][1]['aria-current'], 'page')
+        config_markup = HTML.split('<section id="configuration"', 1)[1].split('</main>', 1)[0]
+        self.assertEqual(config_markup.count('<h2'), 2)
+        self.assertEqual(config_markup.count('<hr'), 1)
+        self.assertEqual(config_markup.count('<h3'), 3)
+        self.assertEqual(config_markup.count('<button'), 4)
+        self.assertLess(config_markup.index('Batch Storage'), config_markup.index('Models &amp; Reasoning'))
+        self.assertIn('Storage location', config_markup)
+        self.assertIn('Batch name', config_markup)
+        self.assertIn('Change Location', config_markup)
+        self.assertIn('New Batch', config_markup)
         self.assertEqual(markup.tags.count('nav'), 1)
         self.assertEqual({name for name, node in markup.nodes.items() if 'nav' in node[2]},
                          {'nav-dashboard', 'nav-configuration'})
         self.assertNotIn('dialog', markup.tags)
-        self.assertIn('hidden', markup.nodes['configuration'][1])
+        self.assertNotIn('hidden', markup.nodes['configuration'][1])
+        self.assertIn('hidden', markup.nodes['dashboard-page'][1])
         for name in ('audit-model', 'model-a', 'model-b', 'effort-a', 'effort-b', 'effort-audit'):
             self.assertEqual(markup.nodes[name][0], 'select')
         self.assertIn('disabled', markup.nodes['effort-audit'][1])
@@ -101,8 +125,6 @@ class DesktopUITests(unittest.TestCase):
         self.assertEqual(markup.nodes["stop"][1]["title"], "Stop after current task")
         self.assertEqual(markup.nodes["audit-result"][1]["aria-live"], "polite")
         self.assertEqual(markup.nodes["plan-path"][1]["tabindex"], "0")
-        self.assertEqual(markup.nodes["attempts"][1]["type"], "number")
-        self.assertIn("hidden", markup.nodes["configure-error"][1])
 
     def test_responsive_accessible_and_safe_text_contract(self):
         for token in ('width:100%', 'height:100vh;display:flex;flex-direction:column', 'padding:16px',
@@ -122,10 +144,12 @@ class DesktopUITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             js = Path(td) / "dashboard.js"
             js.write_text(script, encoding="utf-8")
+            html = Path(td) / "dashboard.html"
+            html.write_text(HTML, encoding="utf-8")
             syntax = subprocess.run([node, "-e", CHECK_JAVASCRIPT, str(js)], capture_output=True,
                                     text=True, timeout=20)
             self.assertEqual(syntax.returncode, 0, syntax.stderr)
-            result = subprocess.run([node, "-e", RUN_COMMONJS, str(fixture), str(js)], capture_output=True,
+            result = subprocess.run([node, "-e", RUN_COMMONJS, str(fixture), str(js), str(html)], capture_output=True,
                                     text=True, encoding="utf-8", errors="replace", timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Dashboard selection, audit, authorization, recovery, export and state contracts passed", result.stdout)

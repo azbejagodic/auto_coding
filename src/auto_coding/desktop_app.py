@@ -41,17 +41,27 @@ h1{font-size:25px;line-height:1.5;margin:0 0 14px;color:#ddd}
 .run-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;margin:22px 0 0}
 .run-summary dt{font-size:18px}.run-summary dd{margin:2px 0 0;font-size:25px;font-weight:650;color:#ddd;overflow-wrap:anywhere}
 .notice{font-size:15px;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0}.notice:empty{display:none}
-.error-link{overflow-wrap:anywhere;font-size:14px;padding:2px 10px;margin-top:6px}
-.configuration-page{color:#ccc;background:#0b0b0b;border:0;border-radius:16px;width:100%;min-height:100%;padding:4px;overflow:visible}
-.configuration-page label{display:block;margin-top:12px}.configuration-page input:not([type=checkbox]),.configuration-page select{background:#161616;border:1px solid #555;border-radius:8px;padding:8px;width:100%}.configuration-page button{font-size:15px;padding:8px 14px}.configuration-page p{font-size:14px;overflow-wrap:anywhere}.configuration-page .controls{gap:8px}
-nav{flex-shrink:0;display:flex;gap:8px;margin-bottom:14px}nav button{font-size:16px;padding:8px 18px}nav [aria-current=page]{background:#202020;border-color:#777}.configuration-page h2{font-size:20px;margin-top:26px}.configuration-page input:not([type=checkbox]),.configuration-page select{max-width:800px}.configuration-page p{max-width:100%;overflow-wrap:anywhere}.model-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}.model-grid label{margin-top:0}select{min-width:0;max-width:100%}
-@media(max-width:700px){body{font-size:16px;padding:12px}.model-grid{grid-template-columns:1fr}.dashboard{padding:18px 14px;min-height:0}button{font-size:17px;padding:10px 16px}.pill{font-size:16px}.file-row{gap:8px}.selected-file{min-height:60px;padding:10px;gap:8px}.run-summary{gap:12px}.run-summary dd{font-size:21px}.section-divider{margin:26px 0}.unlock{margin-bottom:20px}}
+.configuration-page{color:#ccc;padding:4px;min-width:0}
+.configuration-page h2{font-size:22px;margin:0;color:#ddd}
+.configuration-page label{display:block;font-size:16px;margin:14px 0 6px}
+.configuration-page input,.configuration-page select{background:#161616;border:1px solid #555;border-radius:10px;padding:10px 12px;width:100%;min-width:0;font-size:17px}
+.configuration-page button{font-size:16px;padding:10px 18px;min-height:46px}
+.configuration-page .notice{font-size:14px}
+.storage-row,.section-heading{display:flex;align-items:center;gap:12px}
+.storage-row input{flex:1}.storage-row button{flex-shrink:0}
+.section-heading{justify-content:space-between}
+.save-button{min-width:112px}.save-button .icon{width:20px;height:20px}
+.model-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px}
+.model-column{min-width:0}.model-column h3{font-size:18px;margin:18px 0 0}
+nav{flex-shrink:0;display:flex;gap:8px;margin-bottom:14px}nav button{font-size:16px;padding:8px 18px}nav [aria-current=page]{background:#202020;border-color:#777}
+select{min-width:0;max-width:100%}
+@media(max-width:700px){body{font-size:16px;padding:12px}.model-grid{grid-template-columns:1fr}.storage-row{flex-wrap:wrap}.storage-row input{flex-basis:100%}.dashboard{padding:18px 14px;min-height:0}button{font-size:17px;padding:10px 16px}.pill{font-size:16px}.file-row{gap:8px}.selected-file{min-height:60px;padding:10px;gap:8px}.run-summary{gap:12px}.run-summary dd{font-size:21px}.section-divider{margin:26px 0}.unlock{margin-bottom:20px}}
 @media(max-width:400px){.file-row{flex-wrap:wrap}.selected-file{flex-basis:100%}.controls{gap:8px}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}}
 </style></head><body>
-<nav aria-label="App pages"><button id="nav-dashboard" aria-controls="dashboard-page" aria-current="page">Dashboard</button><button id="nav-configuration" aria-controls="configuration">Configuration</button></nav>
+<nav aria-label="App pages"><button id="nav-configuration" aria-controls="configuration" aria-current="page">Configuration</button><button id="nav-dashboard" aria-controls="dashboard-page">Dashboard</button></nav>
 <main id="page-viewport" class="dashboard">
-<div id="dashboard-page" aria-label="Dashboard">
+<div id="dashboard-page" aria-label="Dashboard" hidden>
 <section aria-labelledby="audit-title">
 <h1 id="audit-title">Plan Audit</h1>
 <div class="file-row"><div class="selected-file"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16h16V8zM14 2v6h6M10 10l-3 4 3 4m4-8 3 4-3 4"/></svg><div id="plan-path" tabindex="0" role="textbox" aria-readonly="true" aria-label="Selected JSON file">Selected JSON file</div></div><button id="browse-plan" title="Choose a JSON plan">Browse</button></div>
@@ -67,30 +77,22 @@ nav{flex-shrink:0;display:flex;gap:8px;margin-bottom:14px}nav button{font-size:1
 <p id="progress-error" class="notice red" role="alert"></p>
 </section>
 <p id="message" class="notice" role="status" aria-live="polite"></p>
-<button id="configure-error" class="error-link" hidden>Review configuration</button>
+
 </div>
-<section id="configuration" class="configuration-page" aria-label="Configuration" hidden>
-<h1>Configuration</h1>
-<h2>Local batch storage</h2><p>Create a new batch or select an existing batch, then Save. Changing the parent alone does not change the saved batch.</p>
-<label for="batch-parent">Parent folder</label><input id="batch-parent" readonly><button id="choose-batch-parent">Choose parent folder</button>
-<label for="batch-name">New batch name</label><input id="batch-name" maxlength="120"><button id="create-batch">Create batch</button>
-<label for="batch-selected">Batch to save</label><input id="batch-selected" readonly><button id="choose-batch">Select existing batch</button><button id="save-batch">Save batch selection</button>
-<p id="batch-status" role="status" aria-live="polite"></p><p id="configuration-readiness" class="notice" role="status" aria-live="polite"></p><h2>Project &amp; Git branch</h2>
-<p>Choose a target checkout and feature branch, or select saved run logs. Selection never launches work. Apply your selections before launching. Audit approval is a separate requirement.</p>
-<div class="controls"><button id="browse-project">Choose checkout</button><button id="open-run">Select saved run / audit logs</button></div><p id="project-path"></p><p id="run-folder"></p>
-<div class="controls"><select id="github-branch" aria-label="Feature branch"></select><button id="select-branch">Select branch</button><button id="new-branch">New branch</button><button id="fetch-github">Fetch branches</button></div>
-<div id="branch-form" hidden><label for="branch-name">New feature branch</label><input id="branch-name"><label for="branch-base">Remote base</label><select id="branch-base"></select><label id="branch-base-confirm-label" hidden><input id="branch-base-confirm" type="checkbox"> I confirm this alternate remote base instead of origin/main.</label><div class="controls"><button id="create-branch">Create branch</button><button id="cancel-branch">Cancel</button></div></div>
-<h2>Models &amp; reasoning</h2><button id="refresh-models">Refresh Codex models</button><p id="catalog-status" role="status"></p>
-<div class="model-grid"><div><label for="audit-model">Plan Audit model</label><select id="audit-model"></select><label for="effort-audit">Plan Audit reasoning</label><select id="effort-audit" disabled><option value="high">high</option></select><p>High (required for plan approval)</p></div><div></div>
-<div><label for="model-a">Codex A implementer model</label><select id="model-a"></select><label for="effort-a">A reasoning effort</label><select id="effort-a"></select></div>
-<div><label for="model-b">Codex B reviewer model</label><select id="model-b"></select><label for="effort-b">B reasoning effort</label><select id="effort-b"></select></div></div>
-<button id="save-models">Save models</button><p id="model-preferences-status" role="status"></p>
-<h2>Audit goal &amp; retry budget</h2><label for="audit-goal">Audit goal</label><input id="audit-goal" maxlength="4000">
-<label for="attempts">Attempts per task (1–10)</label><input id="attempts" type="number" min="1" max="10" step="1" value="3" required aria-describedby="attempts-error"><p id="attempts-error" class="notice red" role="status" aria-live="polite"></p>
-<h2>Optional GitHub / previous run &amp; evidence</h2><label for="export-evidence">Saved evidence to include in Download Logs</label><select id="export-evidence"></select><div class="controls"><button id="include-evidence" disabled>Include selected file in log export</button></div>
-<label for="github-repo">Managed GitHub repository (optional)</label><input id="github-repo" placeholder="OWNER/REPO"><div class="controls"><button id="connect-github">Connect repository</button><button id="list-github">My repositories</button><select id="github-repositories" aria-label="Authenticated repositories" hidden></select></div><p id="github-state"></p>
-<label><input id="auto-push" type="checkbox"> Automatically push approved tasks</label><p>Off by default for a new Start. Resume preserves the saved authorization. No automatic merge or force-push.</p><div class="controls"><button id="push-approved">Push Approved Commits</button></div><p id="push-reason"></p>
-<p id="configuration-status" class="notice" role="status" aria-live="polite"></p><p>Every launch requires native confirmation. Local Codex CLI authentication is required. Closing this window leaves the runner alive. Download Fix / Log exports the verified audit report/log, not a generated fix.</p><div class="controls"><button id="apply-configuration">Save / Apply configuration</button><button id="configuration-done">Return to Dashboard</button></div>
+<section id="configuration" class="configuration-page" aria-label="Configuration">
+<section aria-labelledby="storage-title"><h2 id="storage-title">Batch Storage</h2>
+<label for="batch-parent">Storage location</label><div class="storage-row"><input id="batch-parent" readonly><button id="choose-batch-parent">Change Location</button></div>
+<label for="batch-name">Batch name</label><div class="storage-row"><input id="batch-name" maxlength="120"><button id="create-batch">New Batch</button><button id="save-batch" class="save-button" aria-label="Save Batch Storage"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 3h14l3 3v15H3V3zM7 3v6h10V3M7 21v-8h10v8"/></svg>Save</button></div>
+<p id="batch-status" class="notice" role="status" aria-live="polite"></p></section>
+<hr class="section-divider">
+<section aria-labelledby="models-title"><div class="section-heading"><h2 id="models-title">Models &amp; Reasoning</h2><button id="save-models" class="save-button" aria-label="Save Models &amp; Reasoning"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 3h14l3 3v15H3V3zM7 3v6h10V3M7 21v-8h10v8"/></svg>Save</button></div>
+<div class="model-grid">
+<div class="model-column"><h3>Plan Audit</h3><label for="audit-model">Model</label><select id="audit-model"></select><label for="effort-audit">Reasoning</label><select id="effort-audit" disabled><option value="high">high</option></select></div>
+<div class="model-column"><h3>Codex A</h3><label for="model-a">Model</label><select id="model-a"></select><label for="effort-a">Reasoning</label><select id="effort-a"></select></div>
+<div class="model-column"><h3>Codex B</h3><label for="model-b">Model</label><select id="model-b"></select><label for="effort-b">Reasoning</label><select id="effort-b"></select></div>
+</div>
+<p id="catalog-status" class="notice" role="status" aria-live="polite"></p><p id="model-preferences-status" class="notice" role="status" aria-live="polite"></p><p id="configuration-readiness" class="notice" role="status" aria-live="polite"></p><p id="configuration-status" class="notice" role="status" aria-live="polite"></p>
+</section>
 </section></main>
 <script>
 const get = id => document.getElementById(id);
@@ -101,7 +103,7 @@ function message(text, error = false) {
   get('message').className = 'notice ' + (error ? 'red' : 'muted');
   get('configuration-status').textContent = text || '';
 }
-let configurationDirty = false, configurationSignature = null;
+let configurationDirty = false, configurationSignature = null, selectedBatch = '';
 function navigate(page) {
   get('page-viewport').scrollTop = 0;
   get('dashboard-page').hidden = page !== 'dashboard';
@@ -110,10 +112,10 @@ function navigate(page) {
   get('nav-configuration').setAttribute('aria-current', page === 'configuration' ? 'page' : 'false');
 }
 function configure() { navigate('configuration'); }
-function dirtyConfiguration() { configurationDirty = true; get('configuration-readiness').textContent = 'Unsaved changes. Apply configuration before launching.'; updateControls(); }
+function dirtyConfiguration() { configurationDirty = true; get('configuration-readiness').textContent = 'Unsaved model choices. Use Save in Models & Reasoning before launching.'; updateControls(); }
 function profile() { return {model_audit:get('audit-model').value, model_a:get('model-a').value,
   model_b:get('model-b').value, effort_a:get('effort-a').value, effort_b:get('effort-b').value,
-  attempts:Number(get('attempts').value), goal:get('audit-goal').value}; }
+  attempts:latest?.controller?.configuration?.attempts ?? 3, goal:latest?.controller?.configuration?.goal ?? ''}; }
 function preferences() { const p = profile(); return {model_audit:p.model_audit, effort_audit:'high', model_a:p.model_a, effort_a:p.effort_a, model_b:p.model_b, effort_b:p.effort_b}; }
 function modelEfforts(role, selected, restoring = false) {
   const model = (latest?.controller?.models || []).find(m => m.model === get('model-' + role).value);
@@ -128,17 +130,17 @@ function renderConfiguration(c) {
   if (c.batch) {
     if (!batchRendered) {
       get('batch-parent').value = c.batch.parent || '';
-      get('batch-selected').value = c.batch.selected || '';
+      selectedBatch = c.batch.selected || '';
+      get('batch-name').value = selectedBatch.split(/[\\/]/).pop() || '';
       batchRendered = true;
     }
-    get('batch-status').textContent = c.batch.error || ('Saved batch: ' + c.batch.selected);
+    get('batch-status').textContent = c.batch.error || '';
   }
   const signature = JSON.stringify([c.models, c.configuration, c.model_preferences]);
   if (signature !== configurationSignature) {
-    const wasDirty = configurationDirty;
     const savedModels = c.model_preferences ? Object.fromEntries(['model_audit','model_a','model_b','effort_a','effort_b'].map(key => [key, c.model_preferences[key] || ''])) : {};
     const p = configurationDirty ? profile() : {...(c.configuration || {}), ...savedModels};
-    if (c.model_preferences && (!c.configuration || ['model_audit','model_a','model_b','effort_a','effort_b'].some(key => c.model_preferences[key] !== c.configuration[key]))) configurationDirty = true;
+    if (c.model_preferences && c.configuration && ['model_audit','model_a','model_b','effort_a','effort_b'].some(key => c.model_preferences[key] !== c.configuration[key])) configurationDirty = true;
     ['audit','a','b'].forEach(role => {
       const list = get(role === 'audit' ? 'audit-model' : 'model-' + role);
       const selected = p['model_' + role] || '';
@@ -149,21 +151,13 @@ function renderConfiguration(c) {
       list.value = (c.models || []).some(m => m.model === selected && (role !== 'audit' || m.efforts.includes('high'))) ? selected : '';
     });
     ['a','b'].forEach(role => modelEfforts(role, p['effort_' + role], true));
-    if (!wasDirty && c.configuration) { get('attempts').value = String(p.attempts); get('audit-goal').value = p.goal; }
     configurationSignature = signature;
   }
-  get('configuration-readiness').textContent = configurationDirty ? 'Unsaved changes. Apply configuration before launching.' : c.configuration_reason || 'Configuration required.';
-  get('model-preferences-status').textContent = c.preferences_error || (c.model_preferences ? 'Saved model preferences; Apply configuration binds choices to this plan.' : 'Save models independently of Batch Save.');
-  get('catalog-status').textContent = c.catalog_error || ((c.models || []).length ? 'Authenticated CLI capabilities. Availability is revalidated at launch.' : 'Choose checkout, then refresh models. No custom-ID fallback is supported.');
+  get('configuration-readiness').textContent = configurationDirty ? 'Unsaved model choices. Use Save in Models & Reasoning before launching.' : c.configuration_reason || 'Configuration required.';
+  get('model-preferences-status').textContent = c.preferences_error || '';
+  get('catalog-status').textContent = (c.catalog_error ? c.catalog_error + ' Authenticate the local Codex CLI and restart the application to retry discovery.' : '') || ((c.models || []).length ? '' : 'Discovering models. If unavailable, authenticate the local Codex CLI and restart the application.');
 }
-const controls = ['choose-batch-parent','batch-name','create-batch','choose-batch','save-batch','github-repo','connect-github','list-github','github-repositories','github-branch','select-branch','new-branch','fetch-github','branch-name','branch-base','branch-base-confirm','create-branch','cancel-branch','push-approved','browse-project','browse-plan','open-run','attempts','audit-model','audit-goal','auto-push','model-a','model-b','effort-a','effort-b','refresh-models','save-models','apply-configuration'];
-function validateAttempts() {
-  const input = get('attempts'), value = input.value.trim(), number = Number(value);
-  const valid = /^\d+$/.test(value) && Number.isInteger(number) && number >= 1 && number <= 10;
-  input.setAttribute('aria-invalid', String(!valid));
-  get('attempts-error').textContent = valid ? '' : 'Cannot launch: attempts must be a whole number from 1 to 10.';
-  return valid;
-}
+const controls = ['choose-batch-parent','batch-name','create-batch','save-batch','browse-plan','audit-model','model-a','model-b','effort-a','effort-b','save-models'];
 function jsonPlan() { return typeof latest?.controller?.plan === 'string' && /\.json$/i.test(latest.controller.plan); }
 function resumable() { return jsonPlan() && latest?.controller?.resume_ready === true; }
 function approved() {
@@ -176,25 +170,17 @@ function updateControls() {
   controls.forEach(id => { get(id).disabled = locked; });
   get('browse-plan').disabled = locked;
   get('browse-plan').title = c.active !== false || c.uncertain
-    ? 'View configuration and saved evidence; selections are locked while running'
+    ? 'Selections are locked while running or process status is uncertain'
     : 'Choose a JSON plan';
-  ['github-branch','select-branch','new-branch','fetch-github','branch-base','branch-base-confirm','create-branch'].forEach(id => { get(id).disabled = locked || !c.repository || c.preflight?.clean !== true; });
-  const base = get('branch-base').value;
-  get('branch-base-confirm-label').hidden = !base || base === 'main';
-  get('create-branch').disabled ||= !base || (base !== 'main' && !get('branch-base-confirm').checked);
-  get('push-approved').disabled = locked || !c.push?.eligible;
-  get('push-reason').textContent = c.push?.reason || 'Select a managed repository to publish approved local checkpoints.';
-  get('start-audit').disabled = locked || configurationDirty || !validateAttempts() || !jsonPlan() || c.configuration_ready !== true || c.audit_ready !== true;
+  get('start-audit').disabled = locked || configurationDirty || !jsonPlan() || c.configuration_ready !== true || c.audit_ready !== true;
   get('download-audit').disabled = busy || !ready || !c.audit_export_available;
   get('download-logs').disabled = busy || !ready || !latest?.exists;
-  get('export-evidence').disabled = busy || !ready || !latest?.exists;
-  get('include-evidence').disabled = busy || !ready || !latest?.exists || !get('export-evidence').value;
   const verified = audit.status === 'APPROVE' && audit.verified === true;
   get('audit-result').textContent = verified ? '\u2713 Approved' : audit.status === 'APPROVE' ? 'Unverified' : audit.status || 'Idle';
   get('audit-result').className = 'pill ' + (verified ? 'green' : ['REVISE','REJECT','BLOCK','Infrastructure error'].includes(audit.status) ? 'red' : ['Running','Unknown'].includes(audit.status) ? 'amber' : 'muted');
   get('approval-indicator').className = 'indicator' + (!locked && !configurationDirty && c.configuration_ready === true && approved() ? ' green' : '');
   get('audit-error').textContent = c.audit_selection_error || audit.error || (['REVISE','REJECT','BLOCK','Infrastructure error'].includes(audit.status) ? c.audit_reason || 'Audit did not approve this plan. Download the report for details.' : '');
-  get('start').disabled = locked || !validateAttempts() || !(resumable() || (!configurationDirty && c.configuration_ready === true && approved()));
+  get('start').disabled = locked || !(resumable() || (!configurationDirty && c.configuration_ready === true && approved()));
   get('start-label').textContent = resumable() ? 'Resume' : 'Start';
   get('start-reason').textContent = resumable() ? 'Resume uses persisted authorization and identity checks. Pending publication retries the same approved commit first.' : c.start_reason || 'Start requires verified approval for the exact selected inputs and native authorization.';
   get('start').title = get('start-reason').textContent;
@@ -233,42 +219,6 @@ function render(data) {
   const c = data.controller || {};
   renderConfiguration(c);
   get('plan-path').textContent = c.plan || 'Selected JSON file';
-  get('project-path').textContent = (c.repo || 'No repository selected. Restart desktop_app with --repo PATH') + ' | Verified branch: ' + (c.preflight?.branch || 'Unavailable');
-  get('run-folder').textContent = c.logs ? 'Saved run: ' + c.logs : '';
-  const evidence = get('export-evidence');
-  const available = (data.files || []).filter(file => file.status === 'available');
-  const evidenceSignature = JSON.stringify([data.root, available.map(file => file.path)]);
-  if (evidence.datasetSignature !== evidenceSignature) {
-    evidence.replaceChildren();
-    const placeholder = el('option', 'Choose an evidence file'); placeholder.value = ''; evidence.append(placeholder);
-    available.forEach(file => { const option = el('option', file.path); option.value = file.path; evidence.append(option); });
-    evidence.value = '';
-    evidence.datasetSignature = evidenceSignature;
-  }
-  const connection = document.getElementById('github-state');
-  connection.textContent = c.repository ? c.repository + ' | GitHub origin verified locally | Branch: ' + (c.preflight?.branch || 'Detached HEAD') + ' | ' + (c.preflight?.clean === true ? 'Clean' : 'Changes or unavailable status') + (c.github?.error ? ' | ' + c.github.error : '') : 'No GitHub repository selected. Enter OWNER/REPO or a GitHub URL; GitHub CLI is optional.';
-  const branches = document.getElementById('github-branch');
-  const bases = document.getElementById('branch-base');
-  const remoteBases = [...new Set((c.github?.remote || []).filter(name => name.startsWith('origin/') && name !== 'origin/HEAD').map(name => name.slice(7)))];
-  const baseSignature = JSON.stringify([c.repository, remoteBases]);
-  if (bases.datasetSignature !== baseSignature) {
-    bases.replaceChildren();
-    remoteBases.forEach(name => { const option = el('option', 'origin/' + name); option.value = name; bases.append(option); });
-    bases.value = remoteBases.includes('main') ? 'main' : remoteBases.includes('master') ? 'master' : remoteBases[0] || '';
-    bases.datasetSignature = baseSignature;
-    document.getElementById('branch-base-confirm').checked = false;
-    document.getElementById('branch-form').hidden = true;
-  }
-  updateControls();
-  const names = [...new Set([...(c.github?.local || []), ...(c.github?.remote || []).filter(name => name.startsWith('origin/') && name !== 'origin/HEAD').map(name => name.slice(7))])].filter(name => !['main', 'master'].includes(name.toLowerCase()));
-  const signature = JSON.stringify([c.repository, c.preflight?.branch, names]);
-  if (branches.datasetSignature !== signature) {
-    branches.replaceChildren();
-    const placeholder = el('option', 'Choose a feature branch'); placeholder.value = ''; branches.append(placeholder);
-    names.forEach(name => { const option = el('option', name); option.value = name; branches.append(option); });
-    branches.value = names.includes(c.preflight?.branch) ? c.preflight.branch : '';
-    branches.datasetSignature = signature;
-  }
   const git = c.preflight || {};
   const count = data.task_count ?? c.task_count;
   const currentTask = data.state?.current_task;
@@ -296,9 +246,8 @@ function render(data) {
   if (c.plan && !jsonPlan()) errors.push('Select a JSON plan (.json) using Browse.');
   if (c.logs && data.state_error) errors.push(data.state_error);
   if (c.logs && !data.exists) errors.push('Selected log directory is missing or unavailable.');
+  if (configurationDirty || c.configuration_ready !== true) errors.push(configurationDirty ? 'Save model choices in Configuration.' : c.configuration_reason || 'Review Configuration before auditing.');
   get('progress-error').textContent = [...new Set(errors.filter(Boolean))].join(' ');
-  get('configure-error').hidden = c.configuration_ready === true && !configurationDirty && !errors.some(Boolean) && !c.audit?.error;
-  get('configure-error').textContent = c.configuration_ready === true && !configurationDirty ? 'Review configuration' : (configurationDirty ? 'Apply changed configuration' : c.configuration_reason || 'Configuration required') + ' - Configuration';
   if (runPresentation(data).label === 'Completed' && get('message').textContent.startsWith('Launch accepted.')) message('');
   updateControls(); updateElapsed();
 }
@@ -319,98 +268,79 @@ async function refresh(clearMessage = true) {
 async function act(method) {
   if (busy || !ready) return;
   const launch = ['start','resume'].includes(method);
-  const button = {select_repo:'browse-project',select_plan:'browse-plan',open_run:'open-run',start:'start',resume:'start',start_audit:'start-audit',stop_after_task:'stop',download_audit:'download-audit',download_logs:'download-logs',evidence:'include-evidence'}[method];
-  if (get(button).disabled || launch && !validateAttempts()) return;
-  if (method === 'start_audit' && (!latest?.controller?.audit_ready || !get('audit-model').value.trim())) { configure(); message('Choose the target checkout, feature branch and explicit audit model before auditing.'); return; }
+  const button = {select_plan:'browse-plan',start:'start',resume:'start',start_audit:'start-audit',stop_after_task:'stop',download_audit:'download-audit',download_logs:'download-logs'}[method];
+  if (get(button).disabled) return;
+  if (method === 'start_audit' && (!latest?.controller?.audit_ready || !get('audit-model').value.trim())) { configure(); message('Auditing requires a compatible Plan Audit model saved in Configuration and a configured target checkout on a feature branch. Supply the checkout with --repo PATH when starting the desktop app; switch its branch with Git before starting the app. Review Dashboard readiness errors for details.', true); return; }
   // A native selection or confirmation can race polling. Wait, then recheck authorization.
   busy = true; updateControls();
   try {
     if (refreshing) await refreshing;
     if (launch && (latest?.controller?.active !== false || latest?.controller?.uncertain || (method === 'resume' ? !resumable() : !approved()))) throw Error('Selection or authorization changed. Review current status.');
-    const args = launch ? [Number(get('attempts').value)] : [];
+    const args = launch ? [profile().attempts] : [];
     if (method === 'stop_after_task') args.push(latest?.controller?.stop_identity);
-    if (method === 'evidence') args.push(get('export-evidence').value);
-    if (method === 'start_audit') args.push(get('audit-model').value.trim(), get('audit-goal').value);
-    if (method === 'start' && get('auto-push').checked === true) args.push(true);
+    if (method === 'start_audit') args.push(get('audit-model').value.trim(), profile().goal);
     const result = await window.pywebview.api[method](...args);
-    if (result.ok && !result.cancelled && !method.startsWith('download_') && method !== 'evidence') get('auto-push').checked = false;
-    message(result.cancelled ? 'Cancelled. No work launched.' : result.error || result.message || result.warning || (method === 'stop_after_task' && result.ok ? 'Stop requested. Current task and safe checkpoint handling finish first.' : result.ok ? launch ? 'Launch accepted. Waiting for durable runner progress.' : method === 'download_audit' ? 'Verified audit report/log exported. No fix artifact was generated.' : method === 'evidence' ? 'Selected evidence included in Download Logs. Changed files must be selected again.' : '' : result.text || 'Action failed.'), !result.ok);
+    if (method === 'select_plan' && result.ok && !result.cancelled) {
+      const snapshot = await window.pywebview.api.snapshot(); render(snapshot);
+      if (snapshot.controller?.model_preferences && !snapshot.controller.preferences_error && !configurationDirty) await bindModels();
+    }
+    message(result.cancelled ? 'Cancelled. No work launched.' : result.error || result.message || result.warning || (method === 'stop_after_task' && result.ok ? 'Stop requested. Current task and safe checkpoint handling finish first.' : result.ok ? launch ? 'Launch accepted. Waiting for durable runner progress.' : method === 'download_audit' ? 'Verified audit report/log exported. No fix artifact was generated.' : '' : result.text || 'Action failed.'), !result.ok);
   } catch (error) { message('Action failed: ' + error, true); }
   finally {
     busy = false; ready = false; updateControls(); ready = true;
     await refresh(false);
   }
 }
+async function bindModels() {
+  if (!latest?.controller?.repo || !jsonPlan()) return;
+  const result = await window.pywebview.api.apply_configuration(profile());
+  if (!result.ok) throw Error(result.error || 'Cannot bind model choices to this plan. Review Configuration and Save again.');
+  configurationDirty = false;
+}
 async function workspaceAction(method, args, button) {
-  if (busy || !ready || document.getElementById(button).disabled) return;
+  if (busy || !ready || get(button).disabled) return;
   busy = true; updateControls();
   try {
     if (refreshing) await refreshing;
     const result = await window.pywebview.api[method](...args);
-    if (result.ok && result.path && method === 'choose_batch_parent') get('batch-parent').value = result.path;
-    if (result.ok && result.path && ['choose_batch','create_batch'].includes(method)) get('batch-selected').value = result.path;
-    if (method === 'apply_configuration' && result.ok) configurationDirty = false;
-    if (method === 'github_repositories') {
-      const list = document.getElementById('github-repositories'); list.replaceChildren();
-      const placeholder = el('option', 'Choose repository'); placeholder.value = ''; list.append(placeholder);
-      (result.repositories || []).forEach(name => { const option = el('option', name); option.value = name; list.append(option); });
-      list.hidden = !result.available;
+    if (result.ok && !result.cancelled) {
+      if (method === 'choose_batch_parent' && result.path) { get('batch-parent').value = result.path; selectedBatch = ''; }
+      if (method === 'create_batch' && result.path) selectedBatch = result.path;
+      if (method === 'save_model_preferences') {
+        configurationDirty = false;
+        await bindModels();
+      }
     }
-    if (result.ok && method === 'create_github_branch') document.getElementById('branch-form').hidden = true;
-    message(result.cancelled ? 'Cancelled. Saved selections unchanged.' : result.error || result.message || (result.ok ? (method === 'push_approved_commits' ? 'Approved checkpoints remotely published. No merge to main.' : 'Selection updated. No work launched.') : 'Action failed.'), !result.ok);
-  } catch (error) { message('Workspace action failed: ' + error, true); }
-  finally {
-    busy = false; ready = false; updateControls(); ready = true;
-    await refresh(false);
-  }
+    message(result.cancelled ? 'Cancelled. Saved selections unchanged.' : result.error || (result.ok ? method === 'save_model_preferences' ? 'Model choices saved.' : result.message || 'Selection updated. No work launched.' : 'Action failed.'), !result.ok);
+  } catch (error) { message('Configuration action failed: ' + error, true); }
+  finally { busy = false; ready = false; updateControls(); ready = true; await refresh(false); }
 }
-document.getElementById('connect-github').onclick = () => workspaceAction('connect_github', [document.getElementById('github-repo').value.trim()], 'connect-github');
-document.getElementById('list-github').onclick = () => workspaceAction('github_repositories', [], 'list-github');
-document.getElementById('github-repositories').onchange = () => {
-  const value = document.getElementById('github-repositories').value;
-  if (value) { document.getElementById('github-repo').value = value; return workspaceAction('connect_github', [value], 'connect-github'); }
-};
-document.getElementById('select-branch').onclick = () => workspaceAction('checkout_github_branch', [latest?.controller?.repository, document.getElementById('github-branch').value], 'select-branch');
-document.getElementById('fetch-github').onclick = () => workspaceAction('fetch_github', [latest?.controller?.repository], 'fetch-github');
-document.getElementById('new-branch').onclick = () => { if (!document.getElementById('new-branch').disabled) { document.getElementById('branch-base-confirm').checked = false; document.getElementById('branch-form').hidden = false; updateControls(); document.getElementById('branch-name').focus(); } };
-document.getElementById('cancel-branch').onclick = () => { document.getElementById('branch-form').hidden = true; document.getElementById('branch-name').value = ''; };
-document.getElementById('branch-base').onchange = () => { document.getElementById('branch-base-confirm').checked = false; updateControls(); };
-document.getElementById('branch-base-confirm').onchange = updateControls;
-document.getElementById('create-branch').onclick = () => workspaceAction('create_github_branch', [latest?.controller?.repository, document.getElementById('branch-name').value.trim(), document.getElementById('branch-base').value, document.getElementById('branch-base-confirm').checked === true], 'create-branch');
-document.getElementById('push-approved').onclick = () => workspaceAction('push_approved_commits', [], 'push-approved');
-
 get('choose-batch-parent').onclick = () => workspaceAction('choose_batch_parent', [], 'choose-batch-parent');
-get('choose-batch').onclick = () => workspaceAction('choose_batch', [], 'choose-batch');
 get('create-batch').onclick = () => workspaceAction('create_batch', [get('batch-parent').value, get('batch-name').value], 'create-batch');
-get('save-batch').onclick = () => workspaceAction('save_batch', [get('batch-parent').value, get('batch-selected').value], 'save-batch');
-get('attempts').oninput = dirtyConfiguration;
+get('batch-name').oninput = () => { selectedBatch = ''; };
+get('save-batch').onclick = () => workspaceAction('save_batch', [get('batch-parent').value, selectedBatch || get('batch-parent').value + '/' + get('batch-name').value], 'save-batch');
 get('audit-model').onchange = dirtyConfiguration;
-get('audit-model').oninput = dirtyConfiguration;
-get('audit-goal').oninput = dirtyConfiguration;
 ['a','b'].forEach(role => {
   get('model-' + role).onchange = () => { modelEfforts(role); dirtyConfiguration(); };
   get('effort-' + role).onchange = dirtyConfiguration;
 });
 get('save-models').onclick = () => workspaceAction('save_model_preferences', [preferences()], 'save-models');
-get('refresh-models').onclick = () => workspaceAction('refresh_models', [], 'refresh-models');
-get('apply-configuration').onclick = async () => {
-  if (!validateAttempts() || get('apply-configuration').disabled) return;
-  await workspaceAction('apply_configuration', [profile()], 'apply-configuration');
-};
 get('nav-dashboard').onclick = () => navigate('dashboard');
 get('nav-configuration').onclick = configure;
-get('export-evidence').onchange = updateControls;
-get('include-evidence').onclick = () => act('evidence');
-get('configuration-done').onclick = () => navigate('dashboard');
-get('configure-error').onclick = configure;
 get('browse-plan').onclick = async () => {
   if (get('browse-plan').disabled) return;
   if (latest?.controller?.active === false && !latest?.controller?.uncertain) await act('select_plan');
 };
 get('start').onclick = () => act(resumable() ? 'resume' : 'start');
-Object.entries({'browse-project':'select_repo','open-run':'open_run',stop:'stop_after_task','start-audit':'start_audit','download-audit':'download_audit','download-logs':'download_logs'}).forEach(([id,method]) => { get(id).onclick = () => act(method); });
+Object.entries({stop:'stop_after_task','start-audit':'start_audit','download-audit':'download_audit','download-logs':'download_logs'}).forEach(([id,method]) => { get(id).onclick = () => act(method); });
+navigate('configuration');
 updateControls();
-window.addEventListener('pywebviewready', async () => { ready = true; await window.pywebview.api.discover_models(); refresh(); });
+window.addEventListener('pywebviewready', async () => {
+  ready = true;
+  try { await window.pywebview.api.discover_models(); }
+  catch (error) { message('Model discovery unavailable: ' + error + '. Authenticate the local Codex CLI and restart the application.', true); }
+  await refresh(false);
+});
 window.addEventListener('pagehide', () => { closed = true; });
 window.addEventListener('pageshow', () => { closed = false; refresh(false); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !closed) { updateElapsed(); refresh(false); } });

@@ -17,11 +17,11 @@ class Element {
   close() { this.open = false; }
   contains(target) { return this === target || this.children.some(child => child.contains?.(target)); }
 }
+const markup = fs.readFileSync(process.argv[3], 'utf8');
+const ids = new Set([...markup.matchAll(/id="([^"]+)"/g)].map(match => match[1]));
 const nodes = new Map();
-const get = id => { if (!nodes.has(id)) nodes.set(id, new Element(id)); return nodes.get(id); };
-get('attempts').value = '3';
+const get = id => { assert(ids.has(id), 'Missing DOM node: ' + id); if (!nodes.has(id)) nodes.set(id, new Element(id)); return nodes.get(id); };
 get('audit-model').value = '';
-get('audit-goal').value = '';
 get('audit-result').textContent = 'Not audited';
 get('audit-result').className = 'pill muted';
 const document = {getElementById: get, createElement: tag => new Element(tag),
@@ -32,40 +32,26 @@ let data = {root:'', exists:false, empty:true, state:null, events:[], event_erro
     {model:'real-fast', displayName:'Fast', efforts:['minimal','medium'], default:'minimal'},
     {model:'real-reviewer', displayName:'Reviewer', efforts:['high','xhigh'], default:'high'}], active:false, uncertain:false, repo:null, plan:null, logs:null, resume_ready:false, start_ready:false,
     preflight:{branch:'feature/ui', clean:true, errors:[]}}};
+const discoveredModels = data.controller.models;
+data.controller.models = [];
 const calls = [];
 let launchResult = {ok:false, cancelled:true};
-let pendingSelection = null;
 let failStatus = false;
-let evidenceReads = 0;
 let snapshotReads = 0;
 let pendingSnapshot = null;
 const api = {
   discover_models: async () => { calls.push(['discover_models']); return {ok:true, pending:true}; },
   save_model_preferences: async preferences => { calls.push(['save_model_preferences', preferences]); data.controller.model_preferences = preferences; return {ok:true}; },
   choose_batch_parent: async () => ({ok:true, path:'C:/batches'}),
-  choose_batch: async () => ({ok:true, cancelled:true}),
   create_batch: async (parent, name) => { calls.push(['create_batch', parent, name]); return {ok:true, path:parent + '/' + name}; },
   save_batch: async (parent, selected) => { calls.push(['save_batch', parent, selected]); data.controller.batch = {parent, selected, ready:true}; return {ok:true}; },
   apply_configuration: async profile => { calls.push(['apply_configuration', profile]); data.controller.configuration_ready = true; data.controller.configuration = profile; data.controller.model_preferences = {model_audit:profile.model_audit, effort_audit:'high', model_a:profile.model_a, effort_a:profile.effort_a, model_b:profile.model_b, effort_b:profile.effort_b}; return {ok:true}; },
-  github_repositories: async () => ({ok:true, available:false, repositories:[], message:'Enter OWNER/REPO manually; Git authentication remains available.'}),
-  connect_github: async repository => { calls.push(['connect_github', repository]);
-    if (repository === 'bad/repo') return {ok:false, error:'GitHub authentication failed <img onerror=bad()>; authenticate Git and retry.'};
-    Object.assign(data.controller, {repository:'owner/repo', repo:'managed/checkout', github:{local:['main', 'feature/existing'], remote:['origin/main', 'origin/master', 'origin/feature/remote']}, push:{eligible:false, reason:'No approved checkpoints'}});
-    data.controller.preflight = {branch:'main', clean:true, errors:['Runs are blocked on main/master.']}; return {ok:true}; },
-  checkout_github_branch: async (repository, name) => { calls.push(['checkout_github_branch', repository, name]); data.controller.preflight = {branch:name, clean:true, errors:[]}; return {ok:true}; },
-  create_github_branch: async (repository, name, base, confirmed) => { calls.push(['create_github_branch', repository, name, base, confirmed]); data.controller.github.local.push(name); data.controller.preflight.branch = name; return {ok:true}; },
-  fetch_github: async repository => { calls.push(['fetch_github', repository]); return {ok:true}; },
-  push_approved_commits: async () => { calls.push(['push_approved_commits']); return {ok:false, error:'Remote branch changed. Fetch and review; no force push.'}; },
   snapshot: async () => { snapshotReads++; if (pendingSnapshot) await pendingSnapshot; if (failStatus) throw Error('status unavailable'); return structuredClone(data); },
-  select_repo: async (...args) => { calls.push(['select_repo', ...args]); if (pendingSelection) await pendingSelection;
-    data.controller.repo = 'C:\\project with spaces'; return {ok:true}; },
-  select_plan: async (...args) => { calls.push(['select_plan', ...args]); data.controller.plan = 'C:\\plans\\task.json'; data.controller.start_ready = true; return {ok:true}; },
-  open_run: async (...args) => { calls.push(['open_run', ...args]); return {ok:true, cancelled:true}; },
+  select_plan: async (...args) => { calls.push(['select_plan', ...args]); data.controller.plan = 'C:\\plans\\task.json'; data.controller.repo = 'C:/project'; data.controller.start_ready = true; return {ok:true}; },
   start: async (...args) => { calls.push(['start', ...args]); if (launchResult.ok) { data.controller.active = true; data.controller.logs = data.root = 'C:\\runs\\one'; data.exists = true; data.empty = false; } return launchResult; },
   start_audit: async (...args) => { calls.push(['start_audit', ...args]); return launchResult; },
   stop_after_task: async (...args) => { calls.push(['stop_after_task', ...args]); data.controller.stop_requested = true; return {ok:true}; },
   resume: async (...args) => { calls.push(['resume', ...args]); data.controller.active = true; data.controller.resume_ready = false; return {ok:true}; },
-  evidence: async name => { evidenceReads++; return {ok:true, text:'<img src=x onerror=bad()> original evidence: ' + name}; }
 };
 const listeners = {};
 let poll;
@@ -73,10 +59,10 @@ let tick;
 let now = Date.parse('2026-10-25T12:00:00Z');
 const documentListeners = {};
 document.addEventListener = (name, callback) => { documentListeners[name] = callback; };
-const context = vm.createContext({document, window:{pywebview:{api}, addEventListener:(name, callback) => { listeners[name] = callback; }},
+const newContext = () => vm.createContext({document, window:{pywebview:{api}, addEventListener:(name, callback) => { listeners[name] = callback; }},
   Date: class extends Date { static now() { return now; } },
   setInterval:(callback, ms) => { if (ms === 1000) tick = callback; else { assert.equal(ms, 4000); poll = callback; } }});
-vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), context);
+vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), newContext());
 const flush = async () => { await new Promise(resolve => setImmediate(resolve)); };
 const click = async id => { await get(id).onclick(); await flush(); };
 (async () => {
@@ -89,8 +75,16 @@ const click = async id => { await get(id).onclick(); await flush(); };
   assert.equal(get('approval-indicator').className, 'indicator');
   data.controller.preflight.errors = ['Select a Git repository root.'];
   await poll();
-  assert.equal(get('progress-error').textContent, '');
-  assert(!get('configure-error').hidden, 'Fresh launch provides compact configuration guidance');
+  assert(get('progress-error').textContent.includes('Configuration'));
+  assert.equal(get('configuration').hidden, false);
+  assert.equal(get('nav-configuration')['aria-current'], 'page');
+  assert.equal(get('audit-model').children.length, 1);
+  data.controller.catalog_error = 'Discovery unavailable. Authenticate Codex CLI and restart.';
+  await poll(); assert(get('catalog-status').textContent.includes('Authenticate'));
+  assert(get('start-audit').disabled && get('start').disabled);
+  data.controller.catalog_error = null; data.controller.models = discoveredModels;
+  await poll(); assert(get('model-a').children.length > 1);
+  assert.deepEqual(calls.map(call => call[0]), ['discover_models']);
   assert(get('start-audit').disabled);
   await click('nav-configuration'); assert(!get('configuration').hidden);
   await click('nav-dashboard'); assert(get('configuration').hidden);
@@ -104,14 +98,20 @@ const click = async id => { await get(id).onclick(); await flush(); };
   get('batch-name').value = 'Custom batch';
   await click('create-batch');
   assert.deepEqual(calls.at(-1), ['create_batch', 'C:/batches', 'Custom batch']);
-  assert.equal(get('batch-selected').value, 'C:/batches/Custom batch');
+  assert.equal(get('batch-name').value, 'Custom batch');
   assert.equal(data.controller.batch.selected, 'C:/old/saved');
-  await click('choose-batch');
-  assert.equal(get('batch-selected').value, 'C:/batches/Custom batch', 'Cancelled picker preserves draft');
-  assert(get('message').textContent.includes('Cancelled'));
   await click('save-batch');
   assert.deepEqual(calls.at(-1), ['save_batch', 'C:/batches', 'C:/batches/Custom batch']);
   assert.equal(data.controller.batch.selected, 'C:/batches/Custom batch');
+  get('batch-name').value = 'Existing batch'; get('batch-name').oninput();
+  await click('save-batch');
+  assert.deepEqual(calls.at(-1), ['save_batch', 'C:/batches', 'C:/batches/Existing batch']);
+  const parentPicker = api.choose_batch_parent;
+  api.choose_batch_parent = async () => ({ok:true, cancelled:true});
+  await click('choose-batch-parent');
+  assert.equal(get('batch-parent').value, 'C:/batches');
+  assert.equal(data.controller.batch.selected, 'C:/batches/Existing batch');
+  api.choose_batch_parent = parentPicker;
   // Native Browse and contextual settings; no launch on selection.
   await click('browse-plan');
   assert.equal(calls.at(-1)[0], 'select_plan');
@@ -119,56 +119,16 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await click('nav-configuration'); assert(!get('configuration').hidden);
   assert.equal(get('plan-path').textContent, 'C:\\plans\\task.json');
   assert(get('start').disabled);
-  await click('browse-project');
-  assert.equal(calls.at(-1)[0], 'select_repo');
-  assert(get('project-path').textContent.includes('C:\\project with spaces'));
-  assert(get('project-path').textContent.includes('Verified branch: feature/ui'));
-  await click('open-run'); assert.equal(calls.at(-1)[0], 'open_run');
-  assert(get('message').textContent.includes('Cancelled'));
-  await click('configuration-done'); assert.equal(get('configuration').hidden, true);
-
-  // Keep existing managed checkout and branch operations available contextually.
-  await click('list-github'); assert(get('github-repositories').hidden);
-  get('github-repo').value = 'bad/repo'; await click('connect-github');
-  assert(get('message').textContent.includes('<img onerror=bad()>'));
-  get('github-repo').value = 'owner/repo'; await click('connect-github');
-  get('github-branch').value = 'feature/remote'; await click('select-branch');
-  assert.deepEqual(calls.at(-1), ['checkout_github_branch', 'owner/repo', 'feature/remote']);
-  await click('new-branch'); get('branch-name').value = 'feature/test';
-  get('branch-base').value = 'master'; get('branch-base').onchange();
-  assert(get('create-branch').disabled);
-  get('branch-base-confirm').checked = true; get('branch-base-confirm').onchange();
-  await click('create-branch');
-  assert.deepEqual(calls.at(-1), ['create_github_branch', 'owner/repo', 'feature/test', 'master', true]);
-  await click('new-branch'); assert(get('create-branch').disabled, 'Alternate base consent resets for each creation');
-  const beforeCancel = calls.length; await click('cancel-branch');
-  assert.equal(calls.length, beforeCancel); assert(get('branch-form').hidden);
-  data.controller.github.remote = ['origin/master'];
-  data.controller.github.local = ['master']; data.controller.preflight.branch = 'master';
-  await poll(); await click('new-branch');
-  assert.equal(get('branch-base').value, 'master');
-  assert(!get('branch-base-confirm-label').hidden && get('create-branch').disabled);
-  get('branch-base-confirm').checked = true; get('branch-base-confirm').onchange();
-  get('branch-base').onchange(); assert(get('create-branch').disabled, 'Changing base clears consent');
-  await click('cancel-branch');
-  data.controller.preflight.clean = false; await poll();
-  assert(get('new-branch').disabled && get('select-branch').disabled && get('push-approved').disabled);
-  data.controller.preflight.clean = true; data.controller.active = true; await poll();
-  assert(get('connect-github').disabled && get('select-branch').disabled);
-  await click('nav-configuration'); assert(!get('configuration').hidden, 'Configuration navigation remains available during execution');
-  assert(get('audit-model').disabled && get('model-a').disabled && get('apply-configuration').disabled);
   await click('nav-dashboard');
-  data.controller.active = false; data.controller.push = {eligible:true, reason:'Approved checkpoints'};
-  await poll(); await click('push-approved');
-  assert.deepEqual(calls.at(-1), ['push_approved_commits']);
-  assert(get('message').textContent.includes('Remote branch changed'));
+  // Keep native selection races covered through the remaining Browse control.
   let releaseSelection;
-  pendingSelection = new Promise(resolve => { releaseSelection = resolve; });
-  const selecting = click('browse-project'); await flush();
+  const selectedPlan = api.select_plan;
+  api.select_plan = async (...args) => { await new Promise(resolve => { releaseSelection = resolve; }); return selectedPlan(...args); };
+  const selecting = click('browse-plan'); await flush();
   const beforeSelectionRepeat = calls.length;
-  await click('browse-project'); await click('start'); await poll();
+  await click('browse-plan'); await click('start'); await poll();
   assert.equal(calls.length, beforeSelectionRepeat, 'Repeated selections and launch stay blocked during native selection');
-  releaseSelection(); await selecting; pendingSelection = null;
+  releaseSelection(); await selecting; api.select_plan = selectedPlan;
   for (const error of ['Runs are blocked on main/master. Switch to a feature branch first.',
     'Plan validation failed: malformed plan', 'Commit or discard changes before START.']) {
     data.controller.start_ready = false; data.controller.preflight.errors = [error];
@@ -182,8 +142,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await click('nav-configuration');
   assert(!calls.some(call => call[0] === 'start_audit'));
   assert.deepEqual(get('audit-model').children.map(n => n.value), ['', 'explicit-auditor', 'real-reviewer'], 'Audit filters models without High');
-  get('audit-model').value = 'explicit-auditor'; get('audit-model').oninput();
-  get('audit-goal').value = 'Exact goal';
+  get('audit-model').value = 'explicit-auditor'; get('audit-model').onchange();
   get('model-a').value = 'real-fast'; get('model-a').onchange();
   assert.equal(get('effort-a').value, 'minimal');
   assert.deepEqual(get('effort-a').children.map(n => n.value), ['minimal','medium']);
@@ -195,12 +154,35 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await click('save-models');
   assert.equal(data.controller.model_preferences.effort_audit, 'high');
   assert.equal(data.controller.model_preferences.effort_b, 'xhigh');
-  assert.equal(data.controller.configuration, undefined, 'Separate Save does not authorize a plan');
-  assert(get('start-audit').disabled);
-  await click('apply-configuration');
+  assert(data.controller.configuration_ready, 'Save binds choices through apply API for the selected plan');
   assert.equal(data.controller.configuration.effort_b, 'xhigh');
   assert.equal(data.controller.configuration.model_a, 'real-reviewer');
-  await click('configuration-done');
+  data.controller.configuration.goal = 'Exact goal';
+  await poll(); await click('save-models');
+  assert.equal(data.controller.configuration.goal, 'Exact goal', 'Model Save preserves the existing audit goal');
+  // A stale enabled button must still fail closed with guidance for controls that remain.
+  for (const missing of ['model', 'readiness']) {
+    data.controller.audit_ready = missing !== 'readiness';
+    await poll();
+    if (missing === 'model') get('audit-model').value = '';
+    get('start-audit').disabled = false;
+    await click('nav-dashboard');
+    const beforeBlockedAudit = calls.length;
+    await click('start-audit');
+    assert.equal(calls.length, beforeBlockedAudit, 'Blocked audit never invokes the bridge');
+    assert.equal(get('configuration').hidden, false);
+    const guidance = get('configuration-status').textContent;
+    assert(guidance.includes('compatible Plan Audit model saved in Configuration'));
+    assert(guidance.includes('--repo PATH'));
+    assert(guidance.includes('switch its branch with Git before starting the app'));
+    assert(guidance.includes('Dashboard readiness errors'));
+    assert(!guidance.includes('Choose the target checkout, feature branch'));
+    assert.equal(get('message').className, 'notice red');
+    get('audit-model').value = 'explicit-auditor';
+  }
+  data.controller.audit_ready = true;
+  await poll();
+  await click('nav-dashboard');
   let releaseAudit;
   api.start_audit = async (...args) => { calls.push(['start_audit', ...args]); await new Promise(resolve => { releaseAudit = resolve; }); return {ok:true}; };
   const auditing = click('start-audit'); await flush();
@@ -259,22 +241,8 @@ const click = async id => { await get(id).onclick(); await flush(); };
   data.controller.plan = 'C:\\plans\\task.json';
   data.controller.start_ready = data.controller.audit_ready = true;
   await poll();
-  const attempts = get('attempts');
-  for (const value of ['0','11','2.5','','-1','NaN','3.0','Infinity']) {
-    attempts.value = value; attempts.oninput();
-    assert.equal(attempts['aria-invalid'], 'true'); assert(get('start').disabled && get('start-audit').disabled);
-    const before = calls.length; await click('start'); assert.equal(calls.length, before);
-  }
-  for (const value of ['1','3','5','10']) {
-    attempts.value = value; attempts.oninput();
-    assert.equal(attempts['aria-invalid'], 'false'); assert(get('start').disabled, 'Editing budget requires Apply');
-    await click('apply-configuration'); assert(!get('start').disabled);
-    assert.equal(get('attempts-error').textContent, '');
-  }
-  attempts.value = '3'; attempts.oninput(); await click('apply-configuration');
-  attempts.focus(); await poll();
-  assert.equal(document.activeElement, attempts, 'Polling preserves keyboard focus');
-  assert.equal(attempts.value, '3');
+  get('model-a').focus(); await poll();
+  assert.equal(document.activeElement, get('model-a'), 'Polling preserves keyboard focus');
   await click('start'); assert.deepEqual(calls.at(-1), ['start', 3]);
   assert(get('message').textContent.includes('Cancelled'));
   failStatus = true; await poll();
@@ -290,21 +258,6 @@ const click = async id => { await get(id).onclick(); await flush(); };
   data.exists = true; data.root = data.controller.logs = 'C:\\runs\\one';
   data.files = [{path:'review.json', status:'available'}, {path:'gone.txt', status:'missing'}];
   await poll();
-  assert(get('include-evidence').disabled);
-  assert.equal(get('export-evidence').children.length, 2, 'Only available evidence is offered');
-  get('export-evidence').value = 'review.json'; get('export-evidence').onchange();
-  get('auto-push').checked = true;
-  await click('include-evidence');
-  assert.equal(evidenceReads, 1);
-  assert.equal(get('auto-push').checked, true, 'Evidence selection preserves explicit publication preference');
-  get('auto-push').checked = false;
-  assert(get('message').textContent.includes('included in Download Logs'));
-  assert(!get('message').textContent.includes('<img'), 'Raw evidence is exported, never rendered');
-  data.files.push({path:'another.json', status:'available'});
-  await poll(); assert(get('include-evidence').disabled, 'Changed evidence list resets selection');
-  api.evidence = async () => ({ok:false, text:'Evidence changed or missing.'});
-  get('export-evidence').value = 'another.json'; get('export-evidence').onchange();
-  await click('include-evidence'); assert(get('message').textContent.includes('Evidence changed or missing'));
   await poll(); await click('download-audit');
   assert.deepEqual(calls.at(-1), ['download_audit']);
   assert(get('message').textContent.includes('audit-report.json'));
@@ -317,18 +270,16 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await poll(); assert(get('start').disabled); assert.equal(get('start-label').textContent, 'Start');
   data.controller.resume_ready = true;
   await poll(); assert.equal(get('start-label').textContent, 'Resume');
-  attempts.value = '5'; attempts.oninput();
-  await click('start'); assert.deepEqual(calls.at(-1), ['resume', 5]);
+  await click('start'); assert.deepEqual(calls.at(-1), ['resume', 3]);
   assert.equal(get('run-status').textContent, 'Running');
-  assert(get('auto-push').disabled);
   const beforeActiveBrowse = calls.length;
   await click('browse-plan');
   assert.equal(get('configuration').hidden, true, 'Browse never navigates');
   await click('nav-configuration'); assert(!get('configuration').hidden);
   assert.equal(calls.length, beforeActiveBrowse, 'Active-run Browse cannot change selections; Configuration remains independently accessible');
-  assert(get('browse-project').disabled && get('open-run').disabled);
+  assert(get('save-models').disabled && get('audit-model').disabled);
   assert(get('save-batch').disabled && get('create-batch').disabled && get('choose-batch-parent').disabled);
-  await click('configuration-done');
+  await click('nav-dashboard');
   delete data.controller.stop_identity; await poll(); assert(get('stop').disabled);
   data.controller.stop_identity = {run_id:'cli-run', generation:0};
   data.controller.stop_requested = false;
@@ -400,7 +351,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
   assert.equal(snapshotReads, beforeHidden);
   listeners.pageshow(); await flush(); assert(snapshotReads > beforeHidden);
   // Restoring invalid saved efforts never picks a default from the catalog.
-  await click('apply-configuration');
+  await click('save-models');
   data.controller.model_preferences.effort_a = 'retired-effort';
   data.controller.preferences_error = 'Review selections and Save models.';
   await poll();
@@ -413,5 +364,28 @@ const click = async id => { await get(id).onclick(); await flush(); };
   get('model-a').value = 'real-fast'; get('model-a').onchange();
   assert.deepEqual(get('effort-a').children.map(n => n.value), ['future_effort_2']);
   assert.equal(get('effort-a').value, 'future_effort_2');
+  // Saving without plan/batch authorization survives a new JavaScript startup.
+  data.controller.repo = data.controller.plan = data.controller.configuration = null;
+  data.controller.configuration_ready = data.controller.start_ready = data.controller.audit_ready = false;
+  data.controller.preferences_error = null;
+  await poll();
+  const beforeIndependentSave = calls.length;
+  await click('save-models');
+  assert.deepEqual(calls.slice(beforeIndependentSave).map(call => call[0]), ['save_model_preferences']);
+  const saved = structuredClone(data.controller.model_preferences);
+  nodes.clear();
+  vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), newContext());
+  await listeners.pywebviewready(); await flush();
+  assert.equal(get('configuration').hidden, false, 'Every startup opens Configuration');
+  for (const [id, key] of [['audit-model','model_audit'], ['model-a','model_a'], ['model-b','model_b'],
+                            ['effort-a','effort_a'], ['effort-b','effort_b']]) assert.equal(get(id).value, saved[key]);
+  assert(get('start-audit').disabled && get('start').disabled, 'Restored choices never authorize work');
+  data.controller.model_preferences.model_b = 'retired-model';
+  data.controller.preferences_error = 'Unavailable model. Review selections and Save models.';
+  await poll();
+  assert.equal(get('model-b').value, '');
+  assert(get('model-b').children.some(n => n.textContent.includes('retired-model')));
+  assert(get('model-preferences-status').textContent.includes('Review selections'));
+  assert(get('start').disabled && get('start-audit').disabled);
   console.log('Dashboard selection, audit, authorization, recovery, export and state contracts passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
