@@ -19,7 +19,8 @@ import uuid
 import zipfile
 
 from auto_coding.controller_test_sandbox import ControllerTestEnvironmentError, _TestResult
-from auto_coding.final_verification import verification_policy, policy_sha256, unittest_evidence
+from auto_coding.final_verification import (verification_policy, policy_sha256, unittest_evidence,
+                                          validate_session_policy, HOST_OVERHEAD_SECONDS)
 from auto_coding.process_runner import bounded_run, MAX_CAPTURE_BYTES
 from auto_coding.sensitive_paths import is_sensitive_path
 from auto_coding.python_environment import test_environment
@@ -238,13 +239,15 @@ def guest_command(command, repo):
             result.append(r"C:\Python313Embed\python.exe")
             continue
         path = Path(argument)
+        if '\x00' in argument or '..' in PureWindowsPath(argument).parts:
+            raise ValueError("Approved command contains an unsupported guest path")
         if path.is_absolute():
             try:
                 relative = path.relative_to(repo)
             except ValueError:
                 raise ValueError("Approved command refers to an unmapped host path") from None
             argument = str(PureWindowsPath(GUEST) / PureWindowsPath(*relative.parts))
-        elif PureWindowsPath(argument).is_absolute() or PureWindowsPath(argument).drive:
+        elif PureWindowsPath(argument).root or PureWindowsPath(argument).drive:
             raise ValueError("Unmapped Windows command path")
         result.append(argument)
     return result
@@ -492,13 +495,16 @@ def run(command, repo, logs, timeout, *, git, expected_head, expected_branch, po
     manager = None
     try:
         policy = verification_policy(policy)
+        validation = validate_session_policy(policy, repo, require_coverage=session_selection is not None)
+        if not validation['valid']:
+            error = ValueError(str(validation['diagnostics']))
+            error.diagnostics = validation['diagnostics']
+            raise error
         whole_session = session_selection is not None
         expected = policy['test_commands'] if whole_session else policy['test_commands'][index - 1]
         if command != expected or timeout != policy["timeout_seconds"]:
             raise ValueError("Final suite differs from the approved policy")
-        budget = timeout * (len(command) if whole_session else 1)
-        if budget > 86400:
-            raise ValueError('Combined session command deadlines exceed the existing bounded runner capacity')
+        budget = validation['command_seconds'] if whole_session else timeout
         if not WINDOWS:
             raise ValueError("Windows Sandbox final verification requires Windows")
         repo, logs = Path(repo).resolve(), Path(logs).resolve()
@@ -564,7 +570,7 @@ def run(command, repo, logs, timeout, *, git, expected_head, expected_branch, po
             argv = [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
                     base64.b64encode(code.encode("utf-16-le")).decode("ascii")]
         started = True
-        process = launch(argv, cwd=str(script_directory), timeout=budget + 1500, shell=False,
+        process = launch(argv, cwd=str(script_directory), timeout=budget + HOST_OVERHEAD_SECONDS, shell=False,
                          capture_output=True, text=True, encoding="utf-8")
         host_finished = True
         (root / "adapter.stdout.log").write_text(process.stdout or "", encoding="utf-8")
@@ -617,4 +623,5 @@ def run(command, repo, logs, timeout, *, git, expected_head, expected_branch, po
         raise ControllerTestEnvironmentError(
             f"Windows Sandbox final verification could not complete: {exc}; evidence: {root}",
             cleanup_confirmed=clean, process_started=started,
-            details={"stage": "windows_sandbox_final", "evidence": str(root)}) from exc
+            details={"stage": "windows_sandbox_final", "evidence": str(root),
+                     "diagnostics": getattr(exc, 'diagnostics', [])}) from exc

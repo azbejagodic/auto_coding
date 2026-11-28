@@ -66,6 +66,9 @@ class PlanAuditTests(unittest.TestCase):
         self.assertFalse((self.logs / 'audit-evidence.json').exists())
 
     def setUp(self):
+        backend = patch.dict(os.environ, {'AUTOCODING_FINAL_TEST_BACKEND': 'mxc'})
+        backend.start()
+        self.addCleanup(backend.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()

@@ -124,6 +124,7 @@ def load_evidence(engine, directory, repo, plan_sha, ids):
 
 
 def authorize(engine, directory, repo, plan_sha, tasks, policy, controller_tests=None):
+    engine.validate_final_preflight(policy, repo)
     if directory is None:
         raise engine.PilotError("New workflows require an approved plan audit: run audit, inspect its report, then start with --approved-audit DIR")
     try:
@@ -175,6 +176,7 @@ def audit_inputs(engine, plan, repo, *, model, timeout=300, goal="", final_verif
     policy = engine.requested_verification(plan, plan_sha, final_verification_config)
     if policy is None:
         raise engine.PilotError("Plan audit requires designated final verification")
+    engine.validate_final_preflight(policy, repo)
     with plan.open("rb") as stream:
         raw = stream.read(MAX_CONTEXT + 1)
     if len(raw) > MAX_CONTEXT or hashlib.sha256(raw).hexdigest() != plan_sha:

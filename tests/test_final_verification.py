@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -86,6 +87,9 @@ class VerificationPolicyTests(unittest.TestCase):
 
 class FinalVerificationTests(unittest.TestCase):
     def setUp(self):
+        backend = patch.dict(os.environ, {'AUTOCODING_FINAL_TEST_BACKEND': 'mxc'})
+        backend.start()
+        self.addCleanup(backend.stop)
         authorization = approved_plan_fixture()
         authorization.__enter__()
         self.addCleanup(authorization.__exit__, None, None, None)

@@ -107,7 +107,9 @@ def load_tasks(path: Path) -> tuple[list[dict], str]:
         try:
             verification_policy(value["final_verification"])
         except ValueError as exc:
-            raise PilotError(str(exc)) from exc
+            error = PilotError(str(exc))
+            error.diagnostics = exc.diagnostics
+            raise error from exc
     if not 1 <= len(value["tasks"]) <= 30:
         raise PilotError("Expected between 1 and 30 tasks")
     result, ids = [], set()
@@ -142,10 +144,26 @@ def requested_verification(plan, fingerprint, override):
         inline = verification_policy(inline) if inline is not None else None
         override = verification_policy(override) if override is not None else None
     except ValueError as exc:
-        raise PilotError(str(exc)) from exc
+        error = PilotError(str(exc))
+        error.diagnostics = exc.diagnostics
+        raise error from exc
     if inline is not None and override is not None and inline != override:
         raise PilotError("External verification configuration differs from the prepared plan")
     return override if override is not None else inline
+
+
+def validate_final_preflight(policy, repo, *, sandbox_required=False):
+    if policy is None:
+        return
+    from auto_coding.final_verification import validate_session_policy
+    if sandbox_required or 'session_coverage' in policy or os.environ.get(windows_sandbox.BACKEND_ENV) == 'windows-sandbox':
+        result = validate_session_policy(policy, repo, require_coverage=True)
+        if not result['valid']:
+            detail = result['diagnostics'][0]
+            error = PilotError(f"Final verification preflight [{detail['check']}]: {detail['message']}. "
+                               f"Correction: {detail['correction']}")
+            error.diagnostics = result['diagnostics']
+            raise error
 
 
 def controller_commands(task, state):
@@ -2199,6 +2217,7 @@ def _run(plan: Path, repo: Path, logs: Path, *, create_repo=False, resume=False,
         raise PilotError("Controller-focused testing option must be boolean")
     tasks, plan_sha = load_tasks(plan)
     requested_policy = requested_verification(plan, plan_sha, final_verification_config)
+    validate_final_preflight(requested_policy, repo)
     repo = safe_repo(repo, create_repo)
     assert_test_process_safe(repo)
     assert_process_safe(repo)
@@ -2301,6 +2320,8 @@ def _run(plan: Path, repo: Path, logs: Path, *, create_repo=False, resume=False,
             state["initial_git_head"] = manifest["initial_git_head"]
             state["process_ownership"] = 1
             bind_verification(state, manifest, requested_policy, controller_tests, resume=True)
+            validate_final_preflight(state['final_verification'], repo,
+                                     sandbox_required=state['final_test_backend'] == 'windows-sandbox')
             save_json(manifest_path, manifest)
             save_json(state_path, state)
             if not manifest_path.exists() or legacy_branch:
