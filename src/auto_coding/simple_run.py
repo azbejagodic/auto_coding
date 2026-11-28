@@ -35,7 +35,7 @@ from auto_coding.repository_ownership import assert_process_safe
 from auto_coding.launch_preflight import validate_feature_branch, configured_protected_branches
 from auto_coding.sensitive_paths import is_sensitive_path, changed_paths, CHANGE_PATH_OPTIONS
 from auto_coding.final_verification import verification_policy, policy_sha256, unittest_evidence
-from auto_coding import plan_audit, session_testing
+from auto_coding import plan_audit, session_testing, sandbox_repair
 from auto_coding import controller_test_sandbox, windows_sandbox, source_integrity, stop_control
 
 
@@ -655,6 +655,9 @@ def stop_uncertain_saved_process(state, reason):
 
 
 def expected_run_head(state, manifest):
+    corrections = state.get('sandbox_correction_checkpoints', [])
+    if corrections:
+        return corrections[-1]['record']['commit']
     completed = state["completed"]
     if not completed:
         return manifest["initial_git_head"]
@@ -724,6 +727,14 @@ def verify_resume_git(repo, state, manifest, tasks):
                     or record.get("branch") not in (None, branch)):
                 raise PilotError("Pending checkpoint lacks matching independent approval")
             return branch
+    if sandbox_repair.enabled(state):
+        if state.get('sandbox_repair_logs') != manifest.get('sandbox_repair_logs'):
+            raise PilotError('Correction evidence directory changed')
+        try:
+            expected = sandbox_repair.reconcile(sys.modules[__name__], repo, Path(state['sandbox_repair_logs']),
+                                                state, manifest, expected)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise PilotError(f'Sandbox correction reconciliation failed: {exc}') from exc
     if head(repo) != expected:
         raise PilotError("Git HEAD changed from the last approved checkpoint or initial run HEAD")
     return branch
@@ -803,6 +814,10 @@ def publish_approved(repo, state, state_path, events):
     require_run_branch(repo, state.get("branch"))
     config = state.get("auto_push")
     records = [r for r in state["history"] if r.get("commit")]
+    if sandbox_repair.enabled(state):
+        if not final_evidence_valid(repo, state_path.parent, state):
+            return True  # Publication is deferred until the fresh complete final pass.
+        records += [item['record'] for item in state.get('sandbox_correction_checkpoints', [])]
     if not config or not records:
         return True
     record = records[-1]
@@ -1088,6 +1103,7 @@ def verify_review_ready(repo: Path, logs: Path, state: dict, task: dict) -> tupl
     if not git_clean_staged(repo):
         raise PilotError("Review-ready worktree has unstaged or untracked changes")
     assert_staged_paths_safe(repo)
+    sandbox_repair.check_scope(sys.modules[__name__], repo, state)
     diff = git_patch(repo, ["diff", "--cached", "--binary", "--no-ext-diff"])
     if (not diff or hashlib.sha256(diff.encode("utf-8", errors="surrogateescape")).hexdigest()
             != pending.get("diff_sha256")):
@@ -1263,6 +1279,13 @@ def finish_review_verdict(repo, logs, state, state_path, events, task, *, produc
         return stop_review_retry(logs, state, state_path, events,
                                  "Independent review testing " + verification["status"] + "; inspect evidence, then resume B only")
     record["review"] = verdict
+    if state.get('sandbox_correction_context') is not None:
+        if result.get('cleanup_confirmed') is not True:
+            raise PilotError('Correction reviewer cleanup is not confirmed; checkpoint blocked')
+        record.update(base_head=pending['base_head'], diff_sha256=pending['diff_sha256'], branch=state['branch'])
+        record['sandbox_review'] = {'file': verdict_name, 'sha256': source_integrity.digest(verdict),
+                                    'execution_id': result['execution_id'],
+                                    'cleanup_confirmed': result.get('cleanup_confirmed')}
     if verdict["decision"] == "APPROVED" and not verdict["issues"]:
         record.update(base_head=head(repo), diff_sha256=pending["diff_sha256"], branch=state["branch"])
         state["pending_checkpoint"] = {"task": ident, "base_head": pending["base_head"],
@@ -1335,6 +1358,9 @@ def review_ready_task(repo: Path, logs: Path, state: dict, state_path: Path,
         events.emit("controller", "review_retry_authorized", "observed", task_id=ident, attempt=attempt,
                     metadata={"review_invocation_limit": pending["review_invocation_limit"]})
     while True:
+        if (state.get('sandbox_correction_context') is not None
+                and stop_control.pending(logs, state) is not None):
+            return 'stopped'
         record, review_prompt = verify_review_ready(repo, logs, state, task)
         used = pending["review_invocations"]
         limit = pending.get("review_invocation_limit", MAX_REVIEW_PROCESS_ATTEMPTS)
@@ -1411,7 +1437,13 @@ def review_ready_task(repo: Path, logs: Path, state: dict, state_path: Path,
             "if none are established, use APPROVED with empty issues and truthful verification status."
             if state.get("controller_tests", True) else spec.instructions)
         try:
+            if (state.get('sandbox_correction_context') is not None
+                    and stop_control.pending(logs, state) is not None):
+                cleanup_review_scratch(spec, events, ident, attempt)
+                return 'stopped'
             pending["review_invocations"] = ordinal
+            if state.get('sandbox_correction_context') is not None:
+                pending['sandbox_review_cleanup'] = None
             pending.pop("review_retry_after", None)
             pending.pop("review_failure_category", None)
             state["status"] = "running"
@@ -1431,6 +1463,8 @@ def review_ready_task(repo: Path, logs: Path, state: dict, state_path: Path,
                 result = execute(spec.argv, repo, timeout, prompt=review_prompt)
         except BaseException as exc:
             cleanup = getattr(exc, "cleanup_confirmed", None)
+            if state.get('sandbox_correction_context') is not None:
+                pending['sandbox_review_cleanup'] = (cleanup is True or getattr(exc, 'process_started', None) is False)
             if cleanup is not True and not (cleanup is None and getattr(exc, "process_started", None) is False):
                 pending["process_uncertain"] = True
                 pending["review_failure_kind"] = "cleanup_unverified"
@@ -1449,6 +1483,9 @@ def review_ready_task(repo: Path, logs: Path, state: dict, state_path: Path,
         code, output, timed = result
         execution_finished = _execution_clock()
         uncertain = cleanup_unverified(result)
+        if state.get('sandbox_correction_context') is not None:
+            pending['sandbox_review_cleanup'] = getattr(result, 'cleanup_confirmed', None) is True
+            save_json(state_path, state)
         if uncertain:
             pending["process_uncertain"] = True
             pending["review_failure_kind"] = "cleanup_unverified"
@@ -1489,7 +1526,8 @@ def review_ready_task(repo: Path, logs: Path, state: dict, state_path: Path,
                 # A read-only reviewer is still an external process; inspect the
                 # worktree after it exits before accepting either verdict.
                 verify_review_ready(repo, logs, state, task)
-                pending["review_result"] = {"verdict": verdict, "execution_id": execution["seq"]}
+                pending["review_result"] = {"verdict": verdict, "execution_id": execution["seq"],
+                                            "cleanup_confirmed": getattr(result, 'cleanup_confirmed', None)}
                 save_json(state_path, state)
                 return finish_review_verdict(repo, logs, state, state_path, events, task, production=production)
         pending["review_failure_kind"] = failure_kind
@@ -1643,6 +1681,11 @@ def implementation_attempt(repo, logs, state, state_path, events, task, attempt,
     argv = codex_argv(readonly=False, last_message=answer_path, schema=None, model=model_a, reasoning=state.get("model_profile", {}).get("reasoning_a"))
     if (not agent_call_available(state, state_path, events, ident, attempt)
             or not observed_tokens_available(state, state_path, events, ident, attempt)):
+        return None
+    if (state.get('sandbox_correction_context') is not None
+            and stop_control.pending(logs, state) is not None):
+        state['status'] = 'stopped'
+        save_json(state_path, state)
         return None
     execution = events.emit("Codex A", "process_started", "started", task_id=ident, attempt=attempt,
         evidence={"prompt": f"{base}-a-prompt.txt", "stream": f"{base}-a-events.jsonl", "answer": answer_path.name},
@@ -1956,6 +1999,8 @@ def final_evidence_valid(repo, logs, state):
 
 def windows_session_final(repo, logs, state, state_path, events, tasks, saved, selection, stop):
     """A single process gate owns the whole Sandbox lifecycle, not each suite."""
+    if sandbox_repair.enabled(state) and stop_control.pending(logs, state) is not None:
+        return stop('stop_requested')
     policy, ordinal = state['final_verification'], saved['invocation']
     execution = events.emit('tests', 'test_started', 'started', task_id=tasks[-1]['id'], attempt=ordinal,
                             metadata={'index': 1, 'stage': 'final_verification', 'scope': 'session',
@@ -2050,7 +2095,7 @@ def windows_session_final(repo, logs, state, state_path, events, tasks, saved, s
     return True
 
 
-def final_verification(repo, logs, state, state_path, events, execute, tasks):
+def _final_verification_once(repo, logs, state, state_path, events, execute, tasks):
     """Verify the final approved snapshot. Infrastructure failure never repairs code."""
     assert_test_process_safe(repo)
     assert_process_safe(repo)
@@ -2174,6 +2219,55 @@ def final_verification(repo, logs, state, state_path, events, execute, tasks):
     save_json(state_path, state)
     events.emit("controller", "final_verification_finished", "success", metadata={"head": snapshot, "tests": count})
     return True
+
+
+def final_verification(repo, logs, state, state_path, events, execute, tasks):
+    if not sandbox_repair.enabled(state):
+        return _final_verification_once(repo, logs, state, state_path, events, execute, tasks)
+    while True:
+        sandbox_repair.reconcile(sys.modules[__name__], repo, logs, state,
+                                 source_integrity.load(logs / 'run-manifest.json'),
+                                 committed_records(state)[-1]['commit'])
+        if sandbox_repair.stopped(sys.modules[__name__], repo, logs, state, state_path, events):
+            return False
+        files = sandbox_repair.rounds(logs)
+        active = bool(files) and not sandbox_repair.round_paths(logs, len(files))[2].exists()
+        if active:
+            if not sandbox_repair.correct(sys.modules[__name__], repo, logs, state, state_path, events, execute, tasks):
+                return False
+            continue
+        if final_evidence_valid(repo, logs, state):
+            return True
+        previous = state.get('final_verification_result') or {}
+        if (previous.get('outcome') == 'test_failure' and previous.get('head') == head(repo)):
+            if not sandbox_repair.correct(sys.modules[__name__], repo, logs, state, state_path, events, execute, tasks):
+                return False
+            continue
+        snapshot = head(repo)
+        attempts = sandbox_repair.verification_attempts(logs, state, snapshot)
+        if attempts >= 2:
+            raise PilotError('Sandbox verification stage attempt budget exhausted; full diagnostics retained')
+        sandbox_repair.exclusive(logs / f'sandbox-verification-{snapshot}-attempt-{attempts + 1}.json',
+                                 {'head': snapshot, 'binding': sandbox_repair.bound(state),
+                                  'attempt': attempts + 1})
+        if _final_verification_once(repo, logs, state, state_path, events, execute, tasks):
+            if not final_evidence_valid(repo, logs, state):
+                state['final_verification_result'].update(status='failed', outcome='invalid_receipt')
+                save_json(state_path, state)
+                raise PilotError('Final Sandbox receipt could not be revalidated; completion/publication blocked')
+            return True
+        if sandbox_repair.stopped(sys.modules[__name__], repo, logs, state, state_path, events):
+            return False
+        saved = state.get('final_verification_result') or {}
+        if (saved.get('outcome') == 'infrastructure_timeout'
+                and saved.get('execution', {}).get('cleanup_confirmed') is True and attempts < 1):
+            events.emit('controller', 'sandbox_verification_retry', 'reserved', metadata={
+                'head': snapshot, 'reason': 'infrastructure_timeout', 'next_attempt': 2})
+            continue
+        if saved.get('outcome') != 'test_failure':
+            return False
+        if not sandbox_repair.correct(sys.modules[__name__], repo, logs, state, state_path, events, execute, tasks):
+            return False
 
 
 def stop_at_task_boundary(repo, logs, state, state_path, events):
@@ -2345,6 +2439,8 @@ def _run(plan: Path, repo: Path, logs: Path, *, create_repo=False, resume=False,
             if state["completed"] and not git_clean(repo):
                 # Dirty changes are legitimate only when the unfinished task was attempted.
                 if (not state.get("pending_review") and not state.get("pending_execution") and
+                        not (sandbox_repair.enabled(state) and sandbox_repair.rounds(logs)
+                             and not sandbox_repair.round_paths(logs, len(sandbox_repair.rounds(logs)))[2].exists()) and
                         not any(h["task"] not in state["completed"] for h in state["history"])):
                     raise PilotError("Unrecognized changes after last approved checkpoint")
         except (PilotError, OSError, KeyError, TypeError, ValueError) as exc:
@@ -2458,6 +2554,15 @@ def _run(plan: Path, repo: Path, logs: Path, *, create_repo=False, resume=False,
                     "plan_audit": audit_binding}
         state['model_profile'] = manifest['model_profile'] = model_profile
         bind_verification(state, manifest, requested_policy, controller_tests, resume=False)
+        if 'sandbox_correction' in state['final_verification']:
+            if state['final_test_backend'] != 'windows-sandbox':
+                raise PilotError('Sandbox correction requires the Windows Sandbox backend')
+            try:
+                repair_authorization = sandbox_repair.authorization(state, attempts, timeout, review_timeout)
+            except ValueError as exc:
+                raise PilotError(str(exc)) from exc
+            state['sandbox_repair_authorization'] = manifest['sandbox_repair_authorization'] = repair_authorization
+            state['sandbox_repair_logs'] = manifest['sandbox_repair_logs'] = str(logs)
         events = EventLog(timeline_path, run_id)
         if not events.seq:
             events.emit("controller", "run_started", "started", evidence={"manifest": "run-manifest.json"},
@@ -2680,13 +2785,19 @@ def _run(plan: Path, repo: Path, logs: Path, *, create_repo=False, resume=False,
             print(f"STOPPED: correction attempt limit for {ident}. Logs: {logs}")
             return 1
     require_run_branch(repo, state["branch"])
-    if head(repo) != expected_run_head(state, manifest):
+    completion_head = expected_run_head(state, manifest)
+    if sandbox_repair.enabled(state):
+        completion_head = sandbox_repair.reconcile(sys.modules[__name__], repo, logs, state, manifest,
+                                                   committed_records(state)[-1]['commit'])
+    if head(repo) != completion_head:
         raise PilotError("Git HEAD changed before run completion")
     if stop_at_task_boundary(repo, logs, state, state_path, events):
         return 1
     if not final_verification(repo, logs, state, state_path, events, execute, tasks):
         return 1
     if stop_at_task_boundary(repo, logs, state, state_path, events):
+        return 1
+    if sandbox_repair.enabled(state) and not publish_approved(repo, state, state_path, events):
         return 1
     state["status"] = "completed"
     state["current_task"] = None

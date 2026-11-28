@@ -461,7 +461,7 @@ def saved_evidence(logs, receipt, *, head, branch, policy, index, run_id, invoca
 
 
 def saved_session_evidence(logs, receipt, *, head, branch, policy, run_id, invocation,
-                           selection, source_repo, integrity_verdict):
+                           selection, source_repo, integrity_verdict, allow_failure=False):
     if not isinstance(receipt, str) or not re.fullmatch(r'windows-sandbox-[0-9a-f]{32}', receipt):
         raise ValueError('Missing complete-session Sandbox receipt')
     root = logs / receipt
@@ -475,7 +475,8 @@ def saved_session_evidence(logs, receipt, *, head, branch, policy, run_id, invoc
             or request.get('sessionSelection') != selection or request.get('commands') != expected_commands):
         raise ValueError('Receipt does not belong to this complete approved session')
     evidence = validate_evidence(root, request, require_pass=False)
-    if evidence[0] != 0 or evidence[2] or not source_integrity.valid_verdict(evidence[3]):
+    if (evidence[2] or not source_integrity.valid_verdict(evidence[3])
+            or (evidence[0] != 0 and not allow_failure)):
         raise ValueError('Saved complete session did not pass')
     if _json(root / 'integrity-verification.json') != evidence[3] or integrity_verdict != evidence[3]:
         raise source_integrity.IntegrityError('Saved complete-session integrity verdict differs')

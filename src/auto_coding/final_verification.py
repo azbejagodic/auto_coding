@@ -28,7 +28,7 @@ def verification_policy(value):
 
 def _verification_policy(value):
     if (not isinstance(value, dict) or not {"test_commands", "minimum_tests"} <= set(value)
-            <= {"test_commands", "minimum_tests", "timeout_seconds", "session_coverage"}):
+            <= {"test_commands", "minimum_tests", "timeout_seconds", "session_coverage", "sandbox_correction"}):
         raise ValueError("Final verification requires test_commands and minimum_tests; timeout_seconds is optional")
     commands = value["test_commands"]
     if (not isinstance(commands, list) or not 1 <= len(commands) <= 10
@@ -48,6 +48,15 @@ def _verification_policy(value):
               "timeout_seconds": timeout}
     if 'session_coverage' in value:
         result['session_coverage'] = coverage_policy(value['session_coverage'], len(commands), minimum)
+    if 'sandbox_correction' in value:
+        correction = value['sandbox_correction']
+        if (not isinstance(correction, dict) or set(correction) != {'max_rounds', 'path_scope'}
+                or type(correction['max_rounds']) is not int or not 1 <= correction['max_rounds'] <= 5
+                or correction['path_scope'] != 'original_changed_paths'):
+            raise ValueError('Sandbox correction requires 1..5 rounds and original_changed_paths scope')
+        if 'session_coverage' not in result:
+            raise ValueError('Sandbox correction requires complete approved session coverage')
+        result['sandbox_correction'] = dict(correction)
     return result
 
 

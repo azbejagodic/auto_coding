@@ -355,7 +355,14 @@ class DesktopController:
                     continue
                 state = json.loads(path.read_text(encoding="utf-8"))
                 if state.get("repo") == str(self.repo) and state.get("status") in {"completed", "stopped"} and not state.get("pending_checkpoint"):
-                    for record in state.get("history", []):
+                    records = list(state.get('history', []))
+                    if 'sandbox_correction' in state.get('final_verification', {}):
+                        from auto_coding import sandbox_repair
+                        if (not sandbox_repair.enabled(state)
+                                or not simple_run.final_evidence_valid(self.repo, path.parent, state)):
+                            continue
+                        records += [item['record'] for item in state.get('sandbox_correction_checkpoints', [])]
+                    for record in records:
                         if isinstance(record, dict) and isinstance(record.get("commit"), str):
                             approved[record["commit"]] = record
             except (OSError, ValueError, TypeError, AttributeError):

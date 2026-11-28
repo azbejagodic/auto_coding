@@ -108,6 +108,17 @@ def select_session(repo, state, final_head, policy, policy_digest, git):
         checkpoints.append({'task': record['task'], 'base': previous, 'head': record['commit'], 'changes': delta})
         paths.update(path for change in delta for path in change['paths'])
         previous = record['commit']
+    for item in state.get('sandbox_correction_checkpoints', []):
+        record = item['record']
+        if (record.get('base_head') != previous or record.get('branch') != state['branch']
+                or record.get('review', {}).get('decision') != 'APPROVED'
+                or record['review'].get('issues') != [] or item['plan_sha256'] != state['plan_sha256']):
+            raise ValueError('Correction chain does not match its approved base/review/plan')
+        delta = changes(previous, record['commit'])
+        checkpoints.append({'correction': record['task'], 'base': previous, 'head': record['commit'],
+                            'changes': delta, 'checkpoint_sha256': source_integrity.digest(item)})
+        paths.update(path for change in delta for path in change['paths'])
+        previous = record['commit']
     if previous != final_head:
         raise ValueError('Final source is not the complete approved session output')
     net = changes(initial, final_head)

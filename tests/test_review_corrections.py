@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -34,6 +35,9 @@ class ChangeMetadataTests(unittest.TestCase):
 
 class ReviewCorrectionTests(unittest.TestCase):
     def setUp(self):
+        backend = patch.dict(os.environ, {'AUTOCODING_FINAL_TEST_BACKEND': 'mxc'})
+        backend.start()
+        self.addCleanup(backend.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
