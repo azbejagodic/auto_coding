@@ -16,8 +16,8 @@ class Element {
   contains(target) { return this === target || this.children.some(child => child.contains?.(target)); }
 }
 const nodes = new Map();
-const get = id => { if (!nodes.has(id)) nodes.set(id, new Element(id)); return nodes.get(id); };
-get('attempts').value = '3';
+const ids = new Set([...fixture.html.matchAll(/id="([^"]+)"/g)].map(match => match[1]));
+const get = id => { assert(ids.has(id), 'Missing DOM node: ' + id); if (!nodes.has(id)) nodes.set(id, new Element(id)); return nodes.get(id); };
 get('audit-model').value = 'fixture-auditor';
 const document = {getElementById: get, createElement: tag => new Element(tag),
   createTextNode: text => ({textContent: String(text)}), addEventListener() {}};

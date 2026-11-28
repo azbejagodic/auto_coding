@@ -185,8 +185,9 @@ function updateControls() {
   get('start-label').textContent = resumable() ? 'Resume' : 'Start';
   get('start-reason').textContent = resumable() ? 'Resume uses persisted authorization and identity checks. Pending publication retries the same approved commit first.' : c.start_reason || 'Start requires verified approval for the exact selected inputs and native authorization.';
   get('start').title = get('start-reason').textContent;
-  get('stop').disabled = busy || !ready || !c.stop_identity || c.stop_requested || latest?.state?.status === 'completed' || (c.active !== true && !c.uncertain);
-  get('stop').title = c.stop_requested ? 'Stop after current task: request saved' : 'Stop after current task';
+  const pendingAudit = c.automatic_start_pending === true;
+  get('stop').disabled = busy || !ready || (!pendingAudit && (!c.stop_identity || c.stop_requested || latest?.state?.status === 'completed' || (c.active !== true && !c.uncertain)));
+  get('stop').title = pendingAudit ? 'Cancel automatic Start; the read-only audit finishes normally' : c.stop_requested ? 'Stop after current task: request saved' : 'Stop after current task';
 }
 function runPresentation(data) {
   const c = data.controller || {}, state = data.state || {};
@@ -817,6 +818,11 @@ class Bridge:
         self._cancel_automatic_start()
         with self._lock:
             try:
+                ticket = self._automatic_start
+                if (ticket is not None and self._controller is ticket['controller']
+                        and self._controller.logs == ticket['logs']):
+                    self._automatic_start = None
+                    return {'ok': True, 'message': 'Automatic Start cancelled. The read-only audit finishes normally; no run will launch automatically.'}
                 return self._controller.stop_after_task(expected)
             except Exception as exc:
                 return self._failure(exc)
@@ -1003,6 +1009,8 @@ class Bridge:
         with self._lock:
             self._advance_automatic_start()
             status = self.job_status()
+            status['automatic_start_pending'] = bool(
+                self._automatic_start and not self._automatic_start['cancel'].is_set())
             if self._automatic_notice:
                 status['selection_error'] = self._automatic_notice
             try:

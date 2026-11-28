@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from unittest.mock import Mock, patch
 
 from auto_coding import event_log, plan_audit, run_lifecycle, simple_run as runner
@@ -96,6 +97,8 @@ class DashboardAcceptanceTests(unittest.TestCase):
         self.real_call = runner.call
         def git_only(argv, *args, **kwargs):
             self.assertEqual(argv[0], 'git', 'Real model execution forbidden')
+            self.assertNotIn(argv[1], ('push', 'merge', 'rebase', 'reset'),
+                             'Acceptance runs must keep approved checkpoints local')
             return self.real_call(argv, *args, **kwargs)
         self.enterContext(patch.object(runner, 'call', side_effect=git_only))
         self.enterContext(patch('auto_coding.desktop_control.check_audit_model'))
@@ -119,9 +122,12 @@ class DashboardAcceptanceTests(unittest.TestCase):
         return child
 
     def cli(self, argv, env=None):
-        with patch.dict(os.environ, env or {}), contextlib.redirect_stdout(io.StringIO()), \
-                contextlib.redirect_stderr(io.StringIO()):
-            return runner.main(argv)
+        output = io.StringIO()
+        with patch.dict(os.environ, env or {}), contextlib.redirect_stdout(output), \
+                contextlib.redirect_stderr(output):
+            code = runner.main(argv)
+        self.last_cli_output = output.getvalue()
+        return code
 
     def finish_child(self):
         child = self.children[-1]
@@ -149,6 +155,155 @@ class DashboardAcceptanceTests(unittest.TestCase):
         self.assertIsNone(self.bridge._automatic_start)
         self.assertEqual(self.calls, [])
 
+    def fresh_saved_session(self):
+        """Use the normal startup/storage path, independent of legacy fixtures."""
+        self.enterContext(patch.dict(os.environ, {
+            'AUTOCODING_CONFIG_DIR': str(self.root / 'session-settings')}))
+        self.controller = DesktopController()
+        self.bridge = Bridge(controller=self.controller, dialogs=self.dialogs)
+        self.assertTrue(self.bridge.select_repo(str(self.repo))['ok'])
+        idle = self.bridge.snapshot()
+        self.assertIsNone(self.controller.plan)
+        self.assertFalse(idle['controller']['configuration_ready'])
+        self.assertEqual(self.children, [])
+        parent = self.root / 'saved-batches'
+        created = self.bridge.create_batch(str(parent), 'Acceptance batch')
+        self.assertTrue(created['ok'], created)
+        self.assertTrue(self.bridge.save_batch(str(parent), created['path'])['ok'])
+        preferences = dict(model_audit='fixture-auditor', effort_audit='high',
+                           model_a='fixture-a', effort_a='medium',
+                           model_b='fixture-b', effort_b='high')
+        self.assertTrue(self.bridge.save_model_preferences(preferences)['ok'])
+        # A new application restores choices, never a launch ticket or a plan.
+        self.controller = DesktopController()
+        self.bridge = Bridge(controller=self.controller, dialogs=self.dialogs)
+        self.assertTrue(self.bridge.select_repo(str(self.repo))['ok'])
+        self.assertEqual(self.controller.model_preferences, preferences)
+        self.assertEqual(self.controller.batch.selected, Path(created['path']))
+        for _ in range(2):
+            self.bridge.snapshot()
+        self.assertEqual(self.children, [])
+        self.assertEqual(self.dialogs.confirm.call_count, 0)
+        self.assertIsNone(self.bridge._automatic_start)
+        self.assertTrue(self.bridge.select_plan(str(self.plan))['ok'])
+        self.assertEqual(self.controller.plan.read_bytes(), self.plan.read_bytes())
+        self.assertEqual(self.controller.plan.parent, Path(created['path']) / '01_Plans')
+        profile = {key: value for key, value in preferences.items() if key != 'effort_audit'}
+        profile.update(attempts=3, goal='')
+        self.assertTrue(self.bridge.apply_configuration(profile)['ok'])
+        return Path(created['path'])
+
+    def test_saved_startup_automatic_run_local_checkpoints_final_result_and_zip(self):
+        batch = self.fresh_saved_session()
+        self.assertTrue(self.bridge.start_audit('fixture-auditor')['ok'])
+        audit_logs = self.controller.logs
+        imported_plan = self.controller.plan
+        self.assertEqual(audit_logs.parent, batch / '02_Audit')
+        self.assertEqual(self.finish_child(), 0)
+        self.bridge.snapshot()  # Completed audit requests native Start confirmation.
+        self.assertEqual(len(self.children), 2)
+        self.assertEqual(self.dialogs.confirm.call_count, 2)
+        child = self.children[-1]
+        self.assertEqual(child.argv[-1], str(imported_plan))
+        approval = child.argv[child.argv.index('--approved-audit') + 1]
+        self.assertEqual(Path(approval), audit_logs / 'audit')
+        self.assertNotIn('--auto-push-repository', child.argv)
+        trusted_source = str(Path(runner.__file__).resolve().parents[1])
+        self.assertEqual(child.options['cwd'], trusted_source)
+        self.assertEqual(child.options['env']['PYTHONPATH'], trusted_source)
+        self.assertNotIn('PYTHONHOME', child.options['env'])
+        self.run_logs = self.controller.logs
+        self.assertEqual(self.run_logs.parent, batch / '03_Runs')
+        self.assertEqual(self.finish_child(), 0, self.last_cli_output)
+        done = self.completed()
+        self.assertFalse(done['state']['auto_push'])
+        self.assertEqual(self.calls, ['A', 'B'] * 3 + ['final'])
+        before = {path: path.read_bytes() for root in (audit_logs, self.run_logs)
+                  for path in root.rglob('*') if path.is_file()}
+        for method, kind in ((self.bridge.download_audit, 'audit'), (self.bridge.download_logs, 'run')):
+            result = method()
+            self.assertTrue(result['ok'], result)
+            archive_path = Path(result['path'])
+            self.assertEqual(archive_path.parent, batch / '04_Exports')
+            with zipfile.ZipFile(archive_path) as archive:
+                self.assertIsNone(archive.testzip())
+                manifest = json.loads(archive.read('manifest.json'))
+                self.assertEqual(manifest['kind'], kind)
+                self.assertFalse(manifest['partial_snapshot'])
+                self.assertIn('evidence/plan/' + imported_plan.name, archive.namelist())
+                if kind == 'run':
+                    state = json.loads(archive.read('evidence/state.json'))
+                    self.assertEqual(state['completed'], self.ids)
+                    self.assertEqual(state['final_verification_result']['test_count'], 3)
+        self.dialogs.save.assert_not_called()
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        for _ in range(3):
+            self.bridge.snapshot()
+        self.assertEqual(len(self.children), 2)
+        self.assertEqual(self.git('status', '--porcelain'), '')
+        self.assertEqual(self.git('remote'), '')
+
+    def test_saved_session_stop_during_audit_never_launches_run(self):
+        self.fresh_saved_session()
+        self.assertTrue(self.bridge.start_audit('fixture-auditor')['ok'])
+        self.assertTrue(self.bridge.snapshot()['controller']['automatic_start_pending'])
+        result = self.bridge.stop_after_task(None)
+        self.assertTrue(result['ok'], result)
+        self.assertIn('read-only audit finishes normally', result['message'])
+        self.assertFalse(self.bridge.snapshot()['controller']['automatic_start_pending'])
+        self.assertEqual(self.finish_child(), 0, self.last_cli_output)
+        self.assert_automatic_blocked()
+        self.assertEqual(self.git('rev-parse', 'HEAD'), self.initial)
+
+    def test_saved_session_rejected_audit_exports_zip_without_run(self):
+        batch = self.fresh_saved_session()
+        self.decision = 'BLOCK'
+        self.assertTrue(self.bridge.start_audit('fixture-auditor')['ok'])
+        self.assertEqual(self.finish_child(), 1, self.last_cli_output)
+        self.assert_automatic_blocked()
+        result = self.bridge.download_audit()
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(Path(result['path']).parent, batch / '04_Exports')
+        with zipfile.ZipFile(result['path']) as archive:
+            self.assertIsNone(archive.testzip())
+            manifest = json.loads(archive.read('manifest.json'))
+            self.assertEqual(manifest['kind'], 'audit')
+            self.assertFalse(manifest['partial_snapshot'])
+            self.assertIn('evidence/audit/audit-report.json', archive.namelist(), manifest['files'])
+            report = json.loads(archive.read('evidence/audit/audit-report.json'))
+            self.assertEqual(report['decision'], 'BLOCK')
+            expected_plan = json.loads(self.plan.read_bytes())
+            for task in expected_plan['tasks']:
+                task['prompt'] = '[redacted]'
+            self.assertEqual(json.loads(archive.read('evidence/plan/' + self.controller.plan.name)),
+                             expected_plan)
+        self.dialogs.save.assert_not_called()
+        self.assertEqual(self.git('rev-parse', 'HEAD'), self.initial)
+
+    def test_saved_session_stopped_automatic_run_never_restarts(self):
+        self.fresh_saved_session()
+        self.assertTrue(self.bridge.start_audit('fixture-auditor')['ok'])
+        self.assertEqual(self.finish_child(), 0)
+        self.bridge.snapshot()
+        self.assertEqual(len(self.children), 2)
+        self.run_logs = self.controller.logs
+        self.stop_on_a = True
+        self.assertEqual(self.finish_child(), 1)
+        for _ in range(3):
+            stopped = self.bridge.snapshot()
+        self.assertEqual(stopped['state']['status'], 'stopped')
+        self.assertEqual(stopped['state']['completed'], ['one'], self.last_cli_output)
+        self.assertEqual(self.calls, ['A', 'B'])
+        self.assertEqual(len(self.children), 2)
+        head = self.git('rev-parse', 'HEAD')
+        self.controller = DesktopController()
+        self.bridge = Bridge(controller=self.controller, dialogs=self.dialogs)
+        self.assertTrue(self.bridge.select_repo(str(self.repo))['ok'])
+        for _ in range(2):
+            self.bridge.snapshot()
+        self.assertEqual(len(self.children), 2)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+
     def test_automatic_start_waits_for_exit_recovers_lost_callback_and_consumes_once(self):
         child = self.automatic_audit()
         code = self.cli(child.argv[4:], child.options['env'])
@@ -172,6 +327,12 @@ class DashboardAcceptanceTests(unittest.TestCase):
         self.dialogs.confirm.return_value = False
         self.assert_automatic_blocked()
         self.assertEqual(self.dialogs.confirm.call_count, 2)
+
+    def test_automatic_start_without_native_dialogs_never_launches(self):
+        self.automatic_audit()
+        self.assertEqual(self.finish_child(), 0)
+        self.bridge._dialogs = None
+        self.assert_automatic_blocked()
 
     def test_automatic_start_stop_between_approval_and_launch(self):
         self.automatic_audit()
@@ -527,10 +688,9 @@ class DashboardAcceptanceTests(unittest.TestCase):
 
     def render_snapshots(self, snapshots):
         node = shutil.which('node')
-        if node is None:
-            return  # Existing mandatory UI tests report the precise blocker.
+        self.assertIsNotNone(node, 'Node.js is required for acceptance UI checks')
         fixture = self.root / 'ui.json'
-        fixture.write_text(json.dumps({'script': HTML.split('<script>')[1].split('</script>')[0],
+        fixture.write_text(json.dumps({'html': HTML, 'script': HTML.split('<script>')[1].split('</script>')[0],
                                       'snapshots': snapshots}), encoding='utf-8')
         from test_desktop_ui import RUN_COMMONJS
         result = subprocess.run([node, '-e', RUN_COMMONJS,

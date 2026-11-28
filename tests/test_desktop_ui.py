@@ -112,6 +112,7 @@ class DesktopUITests(unittest.TestCase):
         self.assertNotIn('showModal', HTML)
         self.assertEqual(markup.nodes["configuration"][0], "section")
         labels = " ".join(markup.text)
+        self.assertNotIn('Active Batch', labels)
         for text in ("Plan Audit", "Selected JSON file", "Browse", "Start Audit", "Download Fix / Log",
                      "Run controls unlock after approved audit", "Start", "Stop", "Download Logs",
                      "Status", "Task", "Time"):

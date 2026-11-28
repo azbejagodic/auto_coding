@@ -201,6 +201,26 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await click('start-audit'); assert.equal(calls.length, beforeDuplicate);
   releaseAfterAction(); await settlingAudit; pendingSnapshot = null;
 
+  // Audit cancellation needs no run stop identity and never terminates its child.
+  data.controller.active = true;
+  data.controller.automatic_start_pending = true;
+  data.controller.stop_identity = null;
+  await poll();
+  assert.equal(get('stop').disabled, false);
+  assert(get('stop').title.includes('read-only audit finishes normally'));
+  const ordinaryStop = api.stop_after_task;
+  api.stop_after_task = async expected => {
+    calls.push(['cancel_automatic_start', expected]);
+    data.controller.automatic_start_pending = false;
+    return {ok:true, message:'Automatic Start cancelled. The read-only audit finishes normally.'};
+  };
+  await click('stop');
+  assert.deepEqual(calls.at(-1), ['cancel_automatic_start', null]);
+  assert(get('stop').disabled);
+  assert(get('message').textContent.includes('Automatic Start cancelled'));
+  api.stop_after_task = ordinaryStop;
+  data.controller.active = false;
+
   const approved = {status:'APPROVE', verified:true, start_approved:true, identity:{plan_sha256:'exact'}};
   // No UI-local approval, alternate field names, or partial backend flags unlock Start.
   for (const audit of [undefined, {result:'Approved', verified:true}, {status:'APPROVE'},
@@ -373,6 +393,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await click('save-models');
   assert.deepEqual(calls.slice(beforeIndependentSave).map(call => call[0]), ['save_model_preferences']);
   const saved = structuredClone(data.controller.model_preferences);
+  const beforeRestart = calls.length;
   nodes.clear();
   vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), newContext());
   await listeners.pywebviewready(); await flush();
@@ -380,6 +401,8 @@ const click = async id => { await get(id).onclick(); await flush(); };
   for (const [id, key] of [['audit-model','model_audit'], ['model-a','model_a'], ['model-b','model_b'],
                             ['effort-a','effort_a'], ['effort-b','effort_b']]) assert.equal(get(id).value, saved[key]);
   assert(get('start-audit').disabled && get('start').disabled, 'Restored choices never authorize work');
+  assert.deepEqual(calls.slice(beforeRestart).map(call => call[0]), ['discover_models'], 'Startup only discovers models');
+  assert.equal(get('batch-name').value, 'Existing batch');
   data.controller.model_preferences.model_b = 'retired-model';
   data.controller.preferences_error = 'Unavailable model. Review selections and Save models.';
   await poll();
