@@ -152,12 +152,30 @@ class DesktopReaderTests(unittest.TestCase):
             event = {"seq": 1, "evidence": {"output": "missing.txt", "trace": "present.txt",
                                                "unsafe": "../outside.txt"}}
             (root / "events.jsonl").write_text(json.dumps(event), encoding="utf-8")
-            listed = read_run(root)["events"][0]["_evidence_status"]
+            original_open = Path.open
+            def records_only(path, *args, **kwargs):
+                self.assertNotIn(path.name, ('present.txt', 'missing.txt', 'outside.txt'),
+                                 'Polling and unapproved export must not open evidence bodies')
+                return original_open(path, *args, **kwargs)
+            with patch.object(Path, 'open', records_only):
+                snapshot = read_run(root)
+                unapproved = export_run(root)
+            listed = snapshot["events"][0]["_evidence_status"]
             self.assertEqual([(item["path"], item["status"]) for item in listed], [
                 ("missing.txt", "missing"), ("present.txt", "available"),
                 ("../outside.txt", "unsafe path")])
-            self.assertNotIn("possibly sensitive body", json.dumps(read_run(root)))
-            self.assertIn("file.status", HTML)
+            self.assertNotIn("possibly sensitive body", json.dumps(snapshot))
+            for name in ('present.txt', 'missing.txt', '../outside.txt'):
+                self.assertNotIn(name, unapproved['files'])
+            self.assertEqual(read_evidence(root, "present.txt")["text"], "possibly sensitive body")
+            self.assertFalse(read_evidence(root, "missing.txt")["ok"])
+            self.assertFalse(read_evidence(root, "../outside.txt")["ok"])
+            approved = {"present.txt": hashlib.sha256(evidence.read_bytes()).hexdigest(),
+                        "missing.txt": "missing", "../outside.txt": "unsafe"}
+            exported = export_run(root, approved)["files"]
+            self.assertEqual(exported["present.txt"]["text"], "possibly sensitive body")
+            self.assertFalse(exported["missing.txt"]["ok"])
+            self.assertFalse(exported["../outside.txt"]["ok"])
 
     def _reader_ui(self, scenario, data=None):
         from test_desktop_ui import RUN_COMMONJS

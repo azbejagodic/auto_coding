@@ -445,6 +445,9 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_bridge_managed_selection_confirmation_start_and_resume_identity(self):
         from unittest.mock import Mock
+        from test_dashboard_configuration import catalog_fixture
+        from test_desktop_control import FakeProcess
+        self.enterContext(patch('auto_coding.desktop_control.load_catalog', return_value=catalog_fixture()))
         controller = DesktopController(self.root / "runs")
         self.manager.runs_dir = controller.runs_dir
         self.manager.active_check = controller.checkout_busy
@@ -452,7 +455,7 @@ class WorkspaceTests(unittest.TestCase):
         dialogs = Mock()
         bridge = Bridge(controller=controller, dialogs=dialogs)
         self.assertFalse(bridge.github_repositories()["available"])
-        with patch("auto_coding.desktop_control.Popen") as popen:
+        with patch("auto_coding.desktop_control.Popen", side_effect=FakeProcess) as popen:
             self.assertTrue(bridge.connect_github("https://github.com/Owner/Repo.git")["ok"])
             self.assertTrue(bridge.checkout_github_branch("owner/repo", "feature/existing")["ok"])
             self.assertTrue(bridge.create_github_branch("owner/repo", "feature/desktop")["ok"])
@@ -466,13 +469,19 @@ class WorkspaceTests(unittest.TestCase):
             popen.assert_not_called()
             self.assertFalse(bridge.start(4)["ok"], "Missing audit must still block launch")
             dialogs.confirm.assert_not_called()
+            profile = dict(model_audit='fixture-auditor', model_a='fixture-a', model_b='fixture-b',
+                           effort_a='medium', effort_b='high', attempts=4, goal='')
+            invalid = controller.apply_configuration(dict(profile, model_a='unknown'))
+            self.assertFalse(invalid['ok'])
+            configured = controller.apply_configuration(profile)
+            self.assertTrue(configured['ok'], configured)
+            self.assertFalse(bridge.start(4)['ok'], 'Valid configuration cannot replace audit approval')
             approval = self.approve_plan(controller)
             dialogs.confirm.return_value = False
-            self.assertTrue(bridge.start(4)["cancelled"])
+            cancelled = bridge.start(4)
+            self.assertTrue(cancelled.get('cancelled'), cancelled)
             popen.assert_not_called()
             dialogs.confirm.return_value = True
-            popen.return_value = Mock(pid=424242)
-            popen.return_value.poll.return_value = None
             self.assertTrue(bridge.start(4)["ok"])
             argv = popen.call_args.args[0]
             self.assertEqual(argv[argv.index("--repo") + 1], str(repo))
@@ -484,9 +493,32 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertIn(text, confirmation)
             self.assertFalse(bridge.create_github_branch("owner/repo", "feature/blocked")["ok"])
             self.assertFalse(bridge.push_approved_commits()["ok"])
+            logs = controller.logs
+            from auto_coding.simple_run import load_tasks
+            requested = dict(model_a=profile['model_a'], model_b=profile['model_b'],
+                             reasoning_a=profile['effort_a'], reasoning_b=profile['effort_b'])
+            (logs / 'state.json').write_text(json.dumps(dict(status='stopped', repo=str(repo),
+                plan_sha256=load_tasks(plan)[1], completed=[], history=[], model_profile=requested)))
+            (logs / 'run-manifest.json').write_text(json.dumps(dict(model_profile=requested)))
+            controller.process.code = 0
+            controller.poll()
+            resumed = bridge.resume(4)
+            self.assertTrue(resumed['ok'], resumed)
+            argv = popen.call_args.args[0]
+            self.assertIn('--resume', argv)
+            self.assertEqual(argv[argv.index('--repo') + 1], str(repo))
+            self.assertEqual(argv[argv.index('--logs') + 1], str(logs))
+            self.assertEqual(argv[-1], str(plan))
+            self.assertEqual(controller.repository, 'owner/repo')
+            self.assertEqual(self.git(repo, 'branch', '--show-current'), 'feature/desktop')
+            controller.process.code = 0
+            controller.poll()
 
     def test_master_only_remote_confirmed_base_reaches_managed_start(self):
         from unittest.mock import Mock
+        from test_dashboard_configuration import catalog_fixture
+        from test_desktop_control import FakeProcess
+        self.enterContext(patch('auto_coding.desktop_control.load_catalog', return_value=catalog_fixture()))
         self.git(self.remote, "branch", "-m", "main", "master")
         self.git(self.remote, "branch", "-D", "feature/existing")
         controller = DesktopController(self.manager.runs_dir)
@@ -495,7 +527,7 @@ class WorkspaceTests(unittest.TestCase):
         dialogs = Mock()
         dialogs.confirm.return_value = True
         bridge = Bridge(controller=controller, dialogs=dialogs)
-        with patch("auto_coding.desktop_control.Popen") as popen:
+        with patch("auto_coding.desktop_control.Popen", side_effect=FakeProcess) as popen:
             self.assertTrue(bridge.connect_github("https://github.com/Owner/Repo.git")["ok"])
             status = bridge.job_status()
             self.assertEqual(status["github"]["remote"], ["origin/HEAD", "origin/master"])
@@ -510,15 +542,19 @@ class WorkspaceTests(unittest.TestCase):
             self.assertFalse(bridge.job_status()["start_ready"])
             popen.assert_not_called()
             self.assertFalse(bridge.start(2)["ok"])
+            configured = controller.apply_configuration(dict(model_audit='fixture-auditor',
+                model_a='fixture-a', model_b='fixture-b', effort_a='medium', effort_b='high', attempts=2, goal=''))
+            self.assertTrue(configured['ok'], configured)
             self.approve_plan(controller)
-            self.assertTrue(bridge.job_status()["start_ready"])
-            popen.return_value = Mock(pid=424242)
-            popen.return_value.poll.return_value = None
+            status = bridge.job_status()
+            self.assertTrue(status['start_ready'], status)
             self.assertTrue(bridge.start(2)["ok"])
             argv = popen.call_args.args[0]
             self.assertEqual(argv[argv.index("--repo") + 1], str(controller.repo))
             self.assertEqual(argv[-1], str(plan))
             self.assertIn("Branch: feature/master-base", dialogs.confirm.call_args.args[0])
+            controller.process.code = 0
+            controller.poll()
 
     def test_clone_reopen_and_safe_metadata(self):
         repo = self.connect()

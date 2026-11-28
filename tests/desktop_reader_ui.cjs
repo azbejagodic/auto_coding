@@ -22,16 +22,22 @@ class Element {
 const markup = html.split('<script>', 1)[0];
 const nodes = new Map([...markup.matchAll(/\bid="([^"]+)"/g)].map(match => [match[1], new Element()]));
 const get = id => nodes.get(id) || null;
-get('attempts').value = '3';
+assert.equal(get('attempts'), null);
+assert.equal(get('export-evidence'), null);
+assert.equal(get('include-evidence'), null);
 const calls = [];
+let snapshotReads = 0;
 const api = {
-  snapshot: async () => structuredClone(data),
-  evidence: async name => { calls.push(['evidence', name]); return {ok:true, text:'<img onerror=bad()> private log'}; },
-  download_logs: async () => { calls.push(['download_logs']); return {ok:true, message:'Export saved'}; }
+  discover_models: async () => ({ok:true, pending:true}),
+  snapshot: async () => { snapshotReads++; return structuredClone(data); },
+  evidence: async (...args) => { calls.push(['evidence', ...args]); throw Error('Polling/export must not request manual evidence'); },
+  download_logs: async (...args) => { calls.push(['download_logs', ...args]); return {ok:true, message:'Export saved'}; }
 };
 const document = {getElementById:get, createElement:() => new Element(), hidden:false, addEventListener() {}};
 const listeners = {};
-const context = vm.createContext({document, window:{pywebview:{api}, addEventListener:(name, callback) => { listeners[name] = callback; }}, setInterval() {}});
+let poll;
+const context = vm.createContext({document, window:{pywebview:{api}, addEventListener:(name, callback) => { listeners[name] = callback; }},
+  setInterval(callback, ms) { if (ms === 4000) poll = callback; }});
 vm.runInContext(html.split('<script>')[1].split('</script>')[0], context);
 const render = () => vm.runInContext('render(' + JSON.stringify(data) + ')', context);
 const flush = async () => new Promise(resolve => setImmediate(resolve));
@@ -41,8 +47,9 @@ const flush = async () => new Promise(resolve => setImmediate(resolve));
     assert.equal(get('run-task').textContent, '1 / 1');
     assert.notEqual(get('run-status').textContent, 'Completed');
     assert.equal(calls.length, 0, 'Polling must not read evidence bodies');
-    assert.deepEqual(get('export-evidence').children.map(node => node.value),
-      ['', ...data.files.filter(file => file.status === 'available').map(file => file.path)]);
+    const before = snapshotReads;
+    await poll(); await flush();
+    assert.equal(snapshotReads, before + 1);
     await get('download-logs').onclick(); await flush();
     assert.deepEqual(calls, [['download_logs']]);
   } else if (scenario === 'current') {
@@ -55,18 +62,20 @@ const flush = async () => new Promise(resolve => setImmediate(resolve));
     delete data.state.pending_checkpoint; data.summary.completion_confirmed = true; render();
     assert.equal(get('run-status').textContent, 'Completed');
   } else if (scenario === 'evidence') {
-    const select = get('export-evidence');
-    assert.equal(get('include-evidence').disabled, true);
-    assert.deepEqual(select.children.map(node => node.value), ['', 'log.txt']);
-    select.value = 'log.txt'; select.onchange(); render();
-    assert.equal(select.value, 'log.txt', 'Unchanged polling must preserve selection');
-    assert.equal(get('include-evidence').disabled, false);
-    await get('include-evidence').onclick(); await flush();
-    assert.deepEqual(calls, [['evidence', 'log.txt']]);
-    assert(!get('message').textContent.includes('private log'), 'Raw evidence stays in explicit export, not dashboard markup');
-    data.files = [{path:'log.txt', status:'missing'}]; render();
-    assert.deepEqual(select.children.map(node => node.value), ['']);
-    assert.equal(get('include-evidence').disabled, true);
+    const origin = data.root;
+    data.controller.batch = {parent:'other', selected:'other/current', ready:true};
+    await poll(); await flush();
+    assert.equal(vm.runInContext('latest.root', context), origin);
+    assert.equal(calls.length, 0);
+    assert.equal(get('download-logs').disabled, false);
+    await get('download-logs').onclick(); await flush();
+    assert.deepEqual(calls, [['download_logs']], 'Automatic export takes no client evidence paths or current batch');
+    for (const node of nodes.values()) {
+      assert(!node.href, 'Missing/unsafe evidence must not become clickable links');
+      assert(!node.textContent.includes('../secret.txt'));
+    }
+    data.exists = false; await poll(); await flush();
+    assert.equal(get('download-logs').disabled, true);
   } else if (scenario === 'nulls') {
     for (const value of [null, undefined]) {
       data.task_count = value; data.controller.task_count = value;
@@ -81,9 +90,13 @@ const flush = async () => new Promise(resolve => setImmediate(resolve));
     data.files = [{path:payload, status:'available'}]; render();
     assert.equal(get('plan-path').textContent, payload);
     assert(get('progress-error').textContent.includes(payload));
-    const option = get('export-evidence').children[1];
-    assert.equal(option.textContent, payload);
-    assert.equal(option.children.length, 0, 'Payload must remain text, not elements');
+    for (const id of ['plan-path', 'progress-error']) {
+      assert.equal(get(id).children.length, 0, 'Payload must remain text, not elements');
+    }
+    api.download_logs = async () => { calls.push(['download_logs']); return {ok:true, message:payload}; };
+    await get('download-logs').onclick(); await flush();
+    assert.equal(get('message').textContent, payload);
+    assert.equal(get('message').children.length, 0);
     assert.equal(vm.runInContext('globalThis.injected', context), undefined);
   } else { throw Error('Unknown reader scenario: ' + scenario); }
   console.log('Reader scenario passed: ' + scenario);

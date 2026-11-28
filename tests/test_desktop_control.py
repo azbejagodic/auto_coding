@@ -2,6 +2,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -521,13 +522,35 @@ class DesktopControlTests(unittest.TestCase):
         self.assertIn('approved-local', self.controller._approved_checkpoints())
         from auto_coding.desktop_app import Bridge
         dialogs = Mock()
-        export = first / '04_Exports' / 'original.json'
-        dialogs.save.return_value = str(export)
         bridge = Bridge(controller=self.controller, dialogs=dialogs)
         bridge._root = logs
-        self.assertTrue(bridge.download_logs()['ok'])
-        dialogs.save.assert_called_once_with(str(first / '04_Exports' / 'run-logs.json'))
-        self.assertEqual(json.loads(export.read_text())['state']['run_id'], 'original-run')
+        (logs / 'one-01-test-1.txt').write_text('Permitted test evidence')
+        (logs / 'one-01-a-prompt.txt').write_text('Excluded fixture prompt')
+        def exported_archive(export_bridge):
+            result = export_bridge.download_logs()
+            self.assertTrue(result['ok'], result)
+            export = Path(result['path'])
+            self.assertEqual(export.parent, first / '04_Exports')
+            self.assertRegex(export.name, r'^Run_Diagnostics_[0-9a-f]{32}\.zip$')
+            with zipfile.ZipFile(export) as archive:
+                self.assertIsNone(archive.testzip())
+                manifest = json.loads(archive.read('manifest.json'))
+                self.assertEqual(manifest['batch_id'], json.loads((first / 'batch.json').read_text())['id'])
+                self.assertEqual(manifest['kind'], 'run')
+                self.assertEqual(json.loads(archive.read('evidence/state.json'))['run_id'], 'original-run')
+                run_manifest = json.loads(archive.read('evidence/run-manifest.json'))
+                self.assertEqual(run_manifest['run_id'], 'original-run')
+                self.assertEqual(run_manifest['target_repo'], str(self.repo))
+                self.assertEqual(run_manifest['plan_sha256'], state['plan_sha256'])
+                self.assertEqual(archive.read('evidence/one-01-test-1.txt'), b'Permitted test evidence')
+                self.assertNotIn('evidence/one-01-a-prompt.txt', archive.namelist())
+            self.assertEqual(list((second / '04_Exports').iterdir()), [])
+            dialogs.save.assert_not_called()
+            return export
+        export = exported_archive(bridge)
+        original_export = export.read_bytes()
+        self.assertNotEqual(exported_archive(bridge), export)
+        self.assertEqual(export.read_bytes(), original_export)
         # Recover and stop the original job; the selected batch must not receive its request.
         state['status'] = 'running'
         (logs / 'state.json').write_text(json.dumps(state))
@@ -550,6 +573,10 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('--logs') + 1], str(logs))
         restarted.process.code = 0
         restarted.poll()
+        reopened_bridge = Bridge(controller=restarted, dialogs=dialogs)
+        reopened_bridge._root = logs
+        self.assertNotEqual(exported_archive(reopened_bridge), export)
+        self.assertEqual(export.read_bytes(), original_export)
         self.assertEqual(subprocess.run(['git', 'status', '--porcelain'], cwd=self.repo,
                          capture_output=True, text=True, check=True).stdout, '')
 
