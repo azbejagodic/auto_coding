@@ -216,6 +216,45 @@ class BatchStorageTests(unittest.TestCase):
         self.assertFalse(self.parent.exists())
         self.assertFalse(controller.batch.settings.exists())
 
+    def test_import_preserves_bytes_unique_hash_and_rejects_modified_copy(self):
+        import hashlib
+        path = self.create()
+        self.batch.save(self.parent, path)
+        source = self.root / 'source.json'
+        raw = b'{"tasks": [{"id": "one", "prompt": "Do the task"}]}\r\n'
+        source.write_bytes(raw)
+        first = storage.import_plan(self.batch, source)
+        second = storage.import_plan(self.batch, source)
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.parent, path / '01_Plans')
+        self.assertIn(hashlib.sha256(raw).hexdigest(), first.name)
+        source.write_text('{}')
+        self.assertEqual(first.read_bytes(), raw)
+        storage.verify_imported_plan(first)
+        first.write_bytes(raw + b' ')
+        with self.assertRaisesRegex(ValueError, 'bytes changed'):
+            storage.verify_imported_plan(first)
+
+    def test_default_controller_restart_discovers_prior_batches_and_fails_closed(self):
+        with patch.dict(os.environ, {'AUTOCODING_CONFIG_DIR': str(self.root / 'config')}):
+            controller = DesktopController()
+            first, second = self.create('first'), self.create('second')
+            for batch in (first, second):
+                self.assertTrue(controller.configure_batch('save', parent=self.parent, selected=batch)['ok'])
+            old = first / '03_Runs' / 'Run_prior'
+            old.mkdir()
+            repo = self.root / 'repo'
+            repo.mkdir()
+            (old / 'desktop-run.json').write_text(json.dumps({'repo': str(repo), 'status': 'running'}))
+            restarted = DesktopController()
+            restarted.repo = repo
+            self.assertEqual(restarted.runs_dir, second / '03_Runs')
+            self.assertIn(old, restarted._run_directories())
+            self.assertTrue(restarted.checkout_busy(repo))
+            self.assertTrue(restarted._other_active_run())
+            restarted.locations.settings.write_text('{}')
+            self.assertTrue(restarted.checkout_busy(repo))
+            self.assertTrue(restarted._other_active_run())
 
 if __name__ == '__main__':
     unittest.main()

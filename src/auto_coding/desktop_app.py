@@ -227,7 +227,7 @@ function render(data) {
   const c = data.controller || {};
   renderConfiguration(c);
   get('plan-path').textContent = c.plan || 'Selected JSON file';
-  get('project-path').textContent = (c.repo || 'No checkout selected') + ' | Verified branch: ' + (c.preflight?.branch || 'Unavailable');
+  get('project-path').textContent = (c.repo || 'No repository selected. Restart desktop_app with --repo PATH') + ' | Verified branch: ' + (c.preflight?.branch || 'Unavailable');
   get('run-folder').textContent = c.logs ? 'Saved run: ' + c.logs : '';
   const evidence = get('export-evidence');
   const available = (data.files || []).filter(file => file.status === 'available');
@@ -856,7 +856,13 @@ class Bridge:
                 build = lambda: (export_audit(root) if kind == 'audit' else
                     export_run(root, self._approved_evidence.get(identity, {})))
                 initial = build()  # Validate before Save As; re-read after the dialog.
-                destination = self._dialogs.save('audit-report.json' if kind == 'audit' else 'run-logs.json')
+                filename = 'audit-report.json' if kind == 'audit' else 'run-logs.json'
+                # Historical exports follow their original workflow, even after
+                # the operator saves another batch for future launches.
+                context = self._root or root
+                if context.parent.name in ('02_Audit', '03_Runs'):
+                    filename = str(context.parent.parent / '04_Exports' / filename)
+                destination = self._dialogs.save(filename)
                 if not destination:
                     return {'ok': False, 'cancelled': True, 'message': 'Download cancelled. No export written.'}
                 if not isinstance(destination, str) or not Path(destination).is_absolute():
@@ -937,6 +943,7 @@ class Bridge:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Auto-Coding desktop and run log viewer")
     parser.add_argument("--logs", type=Path, help="existing run log directory")
+    parser.add_argument("--repo", type=Path, help="explicit clean target checkout on a feature branch")
     args = parser.parse_args(argv)
     try:
         import webview
@@ -945,6 +952,16 @@ def main(argv=None) -> int:
         return 2
     try:
         api = Bridge(args.logs)
+        if args.repo is not None:
+            original = api._controller.repo
+            result = api.select_repo(str(args.repo))
+            if not result.get('ok'):
+                raise ValueError(result.get('error'))
+            if args.logs is not None and original is not None and original != api._controller.repo:
+                raise ValueError('--repo must match the original repository saved in --logs.')
+            check = api._controller.preflight()
+            if args.logs is None and (check['errors'] or check['clean'] is not True):
+                raise ValueError('Explicit --repo requires a clean target feature branch. ' + ' '.join(check['errors']))
         window = webview.create_window("Auto-Coding - Run Dashboard", html=HTML, js_api=api, width=1280, height=800, min_size=(360, 400))
         api._dialogs = NativeDialogs(webview, window)
         webview.start()

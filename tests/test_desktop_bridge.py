@@ -522,6 +522,24 @@ class DesktopBridgeTests(unittest.TestCase):
             dialogs.confirm("START?")
             window.create_confirmation_dialog.assert_called_once()
 
+    def test_explicit_repo_startup_validates_without_inference_or_branch_changes(self):
+        webview = Mock()
+        api = Mock()
+        api._controller.repo = None
+        api.select_repo.return_value = {'ok': True}
+        api._controller.preflight.return_value = {'errors': [], 'clean': True}
+        with patch.dict(sys.modules, {'webview': webview}), patch(
+                'auto_coding.desktop_app.Bridge', return_value=api):
+            self.assertEqual(main([]), 0)
+            api.select_repo.assert_not_called()
+            self.assertEqual(main(['--repo', str(self.root)]), 0)
+            api.select_repo.assert_called_once_with(str(self.root))
+            api._controller.github.assert_not_called()
+            api._controller.preflight.return_value = {'errors': ['Feature branch required'], 'clean': False}
+            webview.create_window.reset_mock()
+            self.assertEqual(main(['--repo', str(self.root)]), 2)
+            webview.create_window.assert_not_called()
+
     def test_help_is_gui_free_and_main_wires_window_and_startup_error(self):
         with patch.dict(sys.modules, {"webview": None}):
             with self.assertRaises(SystemExit) as exc:

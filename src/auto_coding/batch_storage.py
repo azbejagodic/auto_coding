@@ -1,6 +1,7 @@
 """Exclusive local batches; selection is committed only by an explicit Save."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -164,3 +165,89 @@ class BatchStorage:
             error = 'Batch unavailable: ' + str(exc) + ' Restore it or select a valid batch and Save.'
         return dict(parent=str(self.parent), selected=str(self.selected) if self.selected else None,
                     ready=error is None, error=error)
+
+
+def import_plan(batch, source, forbidden=()):
+    """Copy a bounded plan once; the filename commits to its original bytes."""
+    batch.require(forbidden)
+    source = safe_path(source)
+    from auto_coding.simple_run import MAX_PLAN, load_tasks
+    load_tasks(source)
+    with source.open('rb') as stream:
+        raw = stream.read(MAX_PLAN + 1)
+    if len(raw) > MAX_PLAN:
+        raise ValueError('Plan exceeds the size limit.')
+    digest = hashlib.sha256(raw).hexdigest()
+    target = batch.selected / '01_Plans' / ('Plan_' + uuid.uuid4().hex + '_' + digest + source.suffix.lower())
+    with target.open('xb') as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    load_tasks(target)
+    return target
+
+
+def verify_imported_plan(plan):
+    """Fail closed on edits to imported plans, including after reopening a run."""
+    plan = Path(plan)
+    if plan.parent.name != '01_Plans' or not plan.name.startswith('Plan_'):
+        return  # Original CLI and desktop resume paths remain supported.
+    safe_path(plan)
+    match = re.fullmatch(r'Plan_[0-9a-f]{32}_([0-9a-f]{64})\.(json|txt|md)', plan.name)
+    from auto_coding.simple_run import load_tasks
+    if not match or load_tasks(plan)[1] != match[1]:
+        raise ValueError('Imported plan bytes changed. Select the source plan again and audit the new import.')
+
+
+class RunLocations:
+    """Persist all saved storage locations; changing batches never hides activity."""
+    def __init__(self, settings):
+        self.settings = Path(settings)
+
+    def roots(self):
+        try:
+            saved = read_settings(self.settings)
+        except FileNotFoundError:
+            return []
+        if set(saved) != {'locations'} or not isinstance(saved['locations'], list):
+            raise ValueError('Run location registry is invalid; restore it before launching.')
+        roots = []
+        for item in saved['locations']:
+            if not isinstance(item, dict) or set(item) != {'path', 'id'}:
+                raise ValueError('Invalid run storage identity.')
+            path = safe_path(item['path'])
+            validate_batch(path, expected=item['id'])
+            roots.extend([path / '03_Runs', path / '02_Audit'])
+        return roots
+
+    def remember(self, path, batch_id, forbidden=()):
+        self.roots()  # Never overwrite damaged prior ownership evidence.
+        try:
+            saved = read_settings(self.settings)
+        except FileNotFoundError:
+            saved = {'locations': []}
+        item = {'path': str(path), 'id': batch_id}
+        if item not in saved['locations']:
+            saved['locations'].append(item)
+            write_settings(self.settings, saved, forbidden=(SOURCE, *forbidden))
+
+
+def run_directories(roots):
+    """Explicit enumeration propagates access errors instead of hiding jobs."""
+    result = []
+    for root in dict.fromkeys(roots):
+        root = safe_path(root)
+        try:
+            entries = list(root.iterdir())
+        except FileNotFoundError:
+            if root.exists():
+                raise
+            continue
+        for entry in entries:
+            if entry.name.startswith(('run-', 'Run_', 'Audit_')):
+                safe_path(entry)
+                if entry.is_dir():
+                    # Establish readability even when no launch record exists yet.
+                    list(entry.iterdir())
+                    result.append(entry)
+    return list(dict.fromkeys(result))

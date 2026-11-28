@@ -3,7 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from auto_coding import stop_control
 from auto_coding.desktop_control import DesktopController
@@ -483,6 +483,123 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(json.loads((logs / "state.json").read_text()), runner_state)
         self.assertEqual(json.loads((logs / "desktop-run.json").read_text())["status"], "stopped")
 
+    def save_batch(self, name):
+        from auto_coding.batch_storage import create_batch
+        parent = self.root / 'batches'
+        batch = create_batch(parent, name, (self.repo,))
+        result = self.controller.configure_batch('save', parent=parent, selected=batch)
+        self.assertTrue(result['ok'], result)
+        return batch
+
+    @patch('auto_coding.desktop_control.Popen', side_effect=FakeProcess)
+    def test_batch_import_launch_switch_restart_and_original_resume(self, spawn):
+        from auto_coding.simple_run import load_tasks
+        first = self.save_batch('first')
+        self.assertTrue(self.controller.select_plan(self.plan)['ok'])
+        imported = self.controller.plan
+        original = imported.read_bytes()
+        self.plan.write_text('Source edited after import')
+        self.assertEqual(imported.read_bytes(), original)
+        self.assertTrue(self.controller.start()['ok'])
+        logs = self.controller.logs
+        self.assertEqual(logs.parent, first / '03_Runs')
+        self.assertTrue(logs.name.startswith('Run_'))
+        self.assertEqual(spawn.call_args.args[0][-1], str(imported))
+        self.assertNotIn('--auto-push-repository', spawn.call_args.args[0])
+        self.assertFalse(self.controller.select_plan(self.plan)['ok'])
+        self.assertEqual(self.controller.plan, imported)
+        self.assertFalse(self.controller.configure_batch('save', parent=first.parent, selected=first)['ok'])
+        state = {'run_id': 'original-run', 'status': 'stopped', 'repo': str(self.repo), 'plan_sha256': load_tasks(imported)[1],
+                 'completed': [], 'history': [{'commit': 'approved-local'}]}
+        (logs / 'state.json').write_text(json.dumps(state))
+        (logs / 'run-manifest.json').write_text(json.dumps({'run_id': state['run_id'],
+            'target_repo': str(self.repo), 'plan_sha256': state['plan_sha256']}))
+        self.controller.process.code = 0
+        self.controller.poll()
+        second = self.save_batch('second')
+        self.assertEqual(self.controller.logs, logs)
+        self.assertIn('approved-local', self.controller._approved_checkpoints())
+        from auto_coding.desktop_app import Bridge
+        dialogs = Mock()
+        export = first / '04_Exports' / 'original.json'
+        dialogs.save.return_value = str(export)
+        bridge = Bridge(controller=self.controller, dialogs=dialogs)
+        bridge._root = logs
+        self.assertTrue(bridge.download_logs()['ok'])
+        dialogs.save.assert_called_once_with(str(first / '04_Exports' / 'run-logs.json'))
+        self.assertEqual(json.loads(export.read_text())['state']['run_id'], 'original-run')
+        # Recover and stop the original job; the selected batch must not receive its request.
+        state['status'] = 'running'
+        (logs / 'state.json').write_text(json.dumps(state))
+        request = stop_control.identity(logs)
+        with patch.object(self.controller, 'poll', return_value={'active': None, 'uncertain': True}):
+            self.assertTrue(self.controller.stop_after_task(request)['ok'])
+        self.assertTrue((logs / 'stop-request-00000000.json').exists())
+        self.assertEqual(list((second / '03_Runs').iterdir()), [])
+        state['status'] = 'stopped'
+        (logs / 'state.json').write_text(json.dumps(state))
+        self.assertFalse(self.controller.start()['ok'])  # Explicitly import into the new batch first.
+        restarted = DesktopController(self.runs)
+        self.assertIn(logs, restarted._run_directories())
+        self.assertTrue(restarted.reopen(logs)['ok'])
+        self.assertEqual(restarted.plan, imported)
+        self.assertTrue(restarted.resume()['ok'])
+        argv = spawn.call_args.args[0]
+        self.assertIn('--resume', argv)
+        self.assertEqual(argv[-1], str(imported))
+        self.assertEqual(argv[argv.index('--logs') + 1], str(logs))
+        restarted.process.code = 0
+        restarted.poll()
+        self.assertEqual(subprocess.run(['git', 'status', '--porcelain'], cwd=self.repo,
+                         capture_output=True, text=True, check=True).stdout, '')
+
+    def test_prior_batch_running_and_cleanup_uncertain_block_after_switch_and_restart(self):
+        from auto_coding.repository_ownership import preserve_process_uncertainty
+        first = self.save_batch('first')
+        old = first / '03_Runs' / 'Run_prior'
+        old.mkdir()
+        second = self.save_batch('second')
+        # A previous desktop can still report activity after this selection.
+        metadata = {'repo': str(self.repo), 'plan': str(self.plan), 'status': 'running', 'pid': 99999999}
+        (old / 'desktop-run.json').write_text(json.dumps(metadata))
+        legacy = self.runs / 'run-legacy'
+        legacy.mkdir(parents=True)
+        (legacy / 'state.json').write_text(json.dumps({'repo': str(self.repo), 'status': 'stopped'}))
+        for controller in (self.controller, DesktopController(self.runs)):
+            controller.select_repo(self.repo)
+            self.assertIn(old, controller._run_directories())
+            self.assertIn(legacy, controller._run_directories())
+            self.assertTrue(controller.checkout_busy(self.repo))
+            self.assertTrue(controller._other_active_run())
+            with patch('auto_coding.desktop_control.Popen') as launch:
+                self.assertFalse(controller.start()['ok'])
+                self.assertFalse(controller.start_audit('fake')['ok'])
+                launch.assert_not_called()
+        metadata['status'] = 'stopped'
+        (old / 'desktop-run.json').write_text(json.dumps(metadata))
+        preserve_process_uncertainty(self.repo, old)
+        restarted = DesktopController(self.runs)
+        restarted.select_repo(self.repo)
+        self.assertTrue(restarted.checkout_busy(self.repo))
+        self.assertTrue(restarted._other_active_run())
+        self.assertIsNone(self.controller.logs)
+        self.assertEqual(self.controller.runs_dir, second / '03_Runs')
+
+    def test_imported_plan_tampering_and_publication_block_before_spawn(self):
+        self.save_batch('first')
+        self.assertTrue(self.controller.select_plan(self.plan)['ok'])
+        imported = self.controller.plan
+        imported.write_text('Changed imported bytes')
+        with patch('auto_coding.desktop_control.Popen') as launch:
+            self.assertFalse(self.controller.start()['ok'])
+            self.assertFalse(self.controller.start_audit('fake')['ok'])
+            launch.assert_not_called()
+        self.assertTrue(self.controller.select_plan(self.plan)['ok'])
+        self.controller.repository = 'owner/repo'
+        with patch('auto_coding.desktop_control.Popen') as launch:
+            self.assertFalse(self.controller.start(auto_push=True)['ok'])
+            launch.assert_not_called()
+
 
 class DesktopAuditTests(unittest.TestCase):
     def setUp(self):
@@ -501,6 +618,61 @@ class DesktopAuditTests(unittest.TestCase):
             result = self.controller.start_audit("fake-audit-model", "Complete the goal")
         self.assertTrue(result["ok"], result)
         return spawn.call_args
+
+    def test_batch_audit_uses_imported_bytes_and_original_ledger_location(self):
+        from auto_coding.batch_storage import create_batch
+        from auto_coding import plan_audit, simple_run
+        batch = create_batch(self.fixture.root / 'batches', 'first', (self.fixture.repo,))
+        self.assertTrue(self.controller.configure_batch('save', parent=batch.parent, selected=batch)['ok'])
+        self.assertTrue(self.controller.select_plan(self.fixture.plan)['ok'])
+        imported = self.controller.plan
+        before = self.fixture.files()
+        args, _ = self.launch()
+        logs = self.controller.logs
+        self.assertEqual(logs.parent, batch / '02_Audit')
+        self.assertTrue(logs.name.startswith('Audit_'))
+        self.assertEqual(args[0][-1], str(imported))
+        self.controller.process.code = 0
+        self.controller.poll()
+        # Execute the actual constructed CLI with only the agent replaced.
+        import contextlib
+        import io
+        original = simple_run.audit
+        def fake_agent(*args, **kwargs):
+            return original(*args, execute=self.fixture.execute, **kwargs)
+        with patch.object(simple_run, 'audit', side_effect=fake_agent), patch.object(
+                simple_run.shutil, 'which', return_value='codex'), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(simple_run.main(args[0][4:]), 0)
+        ledger = plan_audit.read_json(plan_audit.ledger_path(self.fixture.repo, self.fixture.identity()))
+        self.assertEqual(Path(ledger['directory']), logs / 'audit')
+        self.assertTrue(self.controller.audit_status()['start_approved'])
+        self.assertEqual(self.fixture.files(), before)
+        self.fixture.plan.write_text('{}')
+        self.assertTrue(self.controller.audit_status()['start_approved'])
+        imported.write_text('{}')
+        self.assertFalse(self.controller.audit_status()['start_approved'])
+
+    def test_batch_change_cannot_retry_consumed_audit_intent_without_cli_ledger(self):
+        from auto_coding.batch_storage import create_batch
+        first = create_batch(self.fixture.root / 'batches', 'first', (self.fixture.repo,))
+        self.assertTrue(self.controller.configure_batch('save', parent=first.parent, selected=first)['ok'])
+        self.assertTrue(self.controller.select_plan(self.fixture.plan)['ok'])
+        with patch('auto_coding.desktop_control.check_audit_model'), patch(
+                'auto_coding.desktop_control.Popen', side_effect=OSError('fixture spawn failure')):
+            self.assertFalse(self.controller.start_audit('fake-audit-model')['ok'])
+        original = self.controller.logs
+        second = create_batch(first.parent, 'second', (self.fixture.repo,))
+        self.assertTrue(self.controller.configure_batch('save', parent=second.parent, selected=second)['ok'])
+        self.assertTrue(self.controller.select_plan(self.fixture.plan)['ok'])
+        self.controller.logs = None  # A fresh application has no selected historical logs.
+        self.assertFalse(self.controller.audit_status()['audit_ready'])
+        with patch('auto_coding.desktop_control.check_audit_model'), patch('auto_coding.desktop_control.Popen') as spawn:
+            result = self.controller.start_audit('fake-audit-model')
+            self.assertFalse(result['ok'])
+            self.assertIn('already recorded', result['error'])
+            spawn.assert_not_called()
+        self.assertTrue(original.exists())
+        self.assertEqual(list((second / '02_Audit').iterdir()), [])
 
     def test_cli_argv_identity_external_storage_and_duplicate_click(self):
         args, options = self.launch()

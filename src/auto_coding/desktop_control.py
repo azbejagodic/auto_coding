@@ -27,7 +27,8 @@ from auto_coding.run_launcher import launch_runner
 from auto_coding import plan_audit, simple_run
 from auto_coding.reviewer_permissions import check_audit_model
 from auto_coding.model_catalog import load_catalog, validate_profile
-from auto_coding.batch_storage import BatchStorage, SOURCE, create_batch
+from auto_coding.batch_storage import (BatchStorage, SOURCE, create_batch, import_plan,
+    verify_imported_plan, RunLocations, run_directories, validate_batch)
 from auto_coding.desktop_settings import settings_root, safe_path
 
 MAX_SETTINGS_BYTES = 64 * 1024
@@ -39,6 +40,8 @@ class DesktopController:
         # Explicit storage remains supported for headless/legacy consumers.
         self.settings_path = (self.runs_dir.parent if runs_dir is not None else settings_root()) / 'desktop-settings.json'
         self.batch = BatchStorage(self.settings_path.with_name('batch-settings.json'))
+        self._legacy_runs_dir = self.runs_dir
+        self.locations = RunLocations(self.settings_path.with_name('run-locations.json'))
         self._batch_required = runs_dir is None
         if self._batch_required and self.batch.status()['ready']:
             self.runs_dir = self.batch.selected / '03_Runs'
@@ -56,7 +59,7 @@ class DesktopController:
         self._lock = threading.Lock()
         self.configuration = None
         self.catalog = []
-        self.catalog_error = 'Choose a checkout and refresh Codex models.'
+        self.catalog_error = 'Start desktop_app with --repo PATH, then refresh Codex models.'
         self._configuration_identity = None
 
     def batch_status(self):
@@ -73,6 +76,11 @@ class DesktopController:
                 return {'ok': True, 'path': str(path), 'message': 'Batch created. Save to use it.'}
             if action != 'save':
                 raise ValueError('Unsupported batch action.')
+            metadata = self.batch.require(forbidden) if self.batch.selected else None
+            if metadata:
+                self.locations.remember(self.batch.selected, metadata['id'], forbidden)
+            candidate = validate_batch(selected, forbidden)
+            self.locations.remember(Path(selected), candidate['id'], forbidden)
             self.batch.save(parent, selected, forbidden)
             self.runs_dir = self.batch.selected / '03_Runs'
             self._batch_required = True
@@ -89,7 +97,7 @@ class DesktopController:
     def refresh_models(self):
         try:
             if self.repo is None:
-                raise ValueError('Choose a verified checkout before refreshing models.')
+                raise ValueError('Start desktop_app with --repo PATH to select a verified checkout before refreshing models.')
             self.catalog = load_catalog(self.repo)
             self.catalog_error = None
             return {'ok': True, 'models': self.catalog}
@@ -101,13 +109,14 @@ class DesktopController:
                 preserve_process_uncertainty(self.repo, self.logs or self.runs_dir)
                 self._launch_uncertain = True
             self.catalog = []
-            self.catalog_error = 'Codex catalog unavailable. Check CLI installation, sign-in and configuration; refresh models.'
+            self.catalog_error = (str(exc) if self.repo is None else 'Codex catalog unavailable. Check CLI installation, sign-in and configuration; refresh models.')
             return {'ok': False, 'error': self.catalog_error, 'models': []}
 
     def configuration_identity(self):
         check = self.preflight()
         if self.repo is None or self.plan is None:
             raise ValueError('Choose a checkout and JSON plan.')
+        verify_imported_plan(self.plan)
         _, digest = load_tasks(self.plan)
         if self.plan.suffix.lower() != '.json' or check.get('errors'):
             raise ValueError('Choose a valid JSON plan and verified feature branch. ' + ' '.join(check.get('errors', [])))
@@ -195,8 +204,13 @@ class DesktopController:
 
     def checkout_busy(self, repo) -> bool:
         """Fail closed for a matching checkout's active or ambiguous run records."""
-        return repository_busy(repo, self.runs_dir, selected_repo=self.repo,
-                               selected_logs=self.logs, selected_activity=self._selected_checkout_busy)
+        try:
+            if repository_busy(repo, self._legacy_runs_dir, selected_repo=self.repo,
+                               selected_logs=self.logs, selected_activity=self._selected_checkout_busy):
+                return True
+            return any(self._stored_run_busy(repo, logs) for logs in self._run_directories())
+        except (OSError, ValueError, TypeError, KeyError):
+            return True
 
     def _selected_checkout_busy(self, repo) -> bool:
         """Adapt this controller's live state to the headless activity checker."""
@@ -241,7 +255,7 @@ class DesktopController:
 
     def _approved_checkpoints(self):
         approved = {}
-        paths = list(self.runs_dir.glob("run-*/state.json"))
+        paths = [logs / "state.json" for logs in self._run_directories()]
         if self.logs and self.logs / "state.json" not in paths:
             paths.append(self.logs / "state.json")
         for path in paths:
@@ -258,6 +272,9 @@ class DesktopController:
         return approved
 
     def select_repo(self, path: str | Path) -> dict:
+        status = self.job_status()
+        if status['active'] is not False or status.get('uncertain'):
+            return self._fail('Cannot change selections while a job is active or uncertain.')
         try:
             repo = validate_repository_root(path, run_command=bounded_run)
             self.repo = repo
@@ -275,11 +292,16 @@ class DesktopController:
             return {"ok": False, "path": None, "error": self.error}
 
     def select_plan(self, path: str | Path) -> dict:
+        status = self.job_status()
+        if status['active'] is not False or status.get('uncertain'):
+            return self._fail('Cannot change selections while a job is active or uncertain.')
         try:
             plan = Path(path).expanduser().resolve(strict=True)
             if not plan.is_file() or plan.suffix.lower() not in {".json", ".txt", ".md"}:
                 raise ValueError("Select an existing .json, .txt, or .md plan file.")
             load_tasks(plan)
+            if self._batch_required:
+                plan = import_plan(self.batch, plan, (self.repo,) if self.repo else ())
             self.plan = plan
             self.load_configuration()
             self.error = None
@@ -290,6 +312,10 @@ class DesktopController:
             return {"ok": False, "path": None, "error": self.error}
 
     def select_logs(self, path: str | Path) -> dict:
+        status = self.job_status()
+        same_logs = self.logs is not None and Path(path).expanduser().resolve() == self.logs
+        if (status['active'] is not False or status.get('uncertain')) and not (same_logs and self.process is None):
+            return self._fail('Cannot change selections while a job is active or uncertain.')
         try:
             logs = Path(path).expanduser().resolve(strict=True)
             if not logs.is_dir(): raise ValueError("Select an existing run logs directory.")
@@ -313,7 +339,10 @@ class DesktopController:
         self._require_batch()
         if self.repo is None or self.plan is None:
             raise ValueError("Select and validate a repository and plan first.")
+        if self._batch_required and self.plan.parent != self.batch.selected / '01_Plans':
+            raise ValueError('Select and import a plan into the saved batch before a new launch.')
         # Revalidate plan on launch; never trust stale UI validation.
+        verify_imported_plan(self.plan)
         load_tasks(self.plan)
         check = self.preflight()
         if check["errors"]: raise ValueError(" ".join(check["errors"]))
@@ -351,7 +380,7 @@ class DesktopController:
                 self.runs_dir.mkdir(parents=True, exist_ok=True)
                 # Stable launch intent prevents a second child even if the parent
                 # crashes before the CLI reserves its authoritative audit ledger.
-                logs = self.runs_dir / ("run-audit-" + plan_audit.digest(identity))
+                logs = self._audit_launch_path(identity)
                 try:
                     logs.mkdir(exist_ok=False)
                 except FileExistsError:
@@ -385,6 +414,7 @@ class DesktopController:
         try:
             if self.repo is None or self.plan is None:
                 return result
+            verify_imported_plan(self.plan)
             tasks, fingerprint = load_tasks(self.plan)
             if self.repo == Path(simple_run.__file__).resolve().parents[2]:
                 raise ValueError("Select a separate target checkout; the live controller checkout cannot be audited.")
@@ -423,7 +453,7 @@ class DesktopController:
             _, _, identity, _ = plan_audit.audit_inputs(simple_run, self.plan, self.repo,
                 model="identity-check", controller_tests=False)
             ledger = plan_audit.ledger_path(self.repo, identity)
-            launch_logs = self.runs_dir / ("run-audit-" + plan_audit.digest(identity))
+            launch_logs = self._audit_launch_path(identity)
             consumed = ledger.exists() or launch_logs.exists()
             result["audit_ready"] = not consumed
             if ledger.exists():
@@ -469,29 +499,48 @@ class DesktopController:
         if not DesktopController._valid_pid(pid): return False
         return run_lifecycle.pid_active(pid)
 
+    def _run_directories(self):
+        roots = [self._legacy_runs_dir, self.runs_dir, *self.locations.roots()]
+        if self._batch_required and self.batch.selected:
+            roots.append(self.batch.selected / '02_Audit')
+        return run_directories(roots)
+
+    def _audit_launch_path(self, identity):
+        digest = plan_audit.digest(identity)
+        # A parent crash can consume the desktop intent before the CLI ledger
+        # exists. Saving another batch must never buy a second one-shot call.
+        for logs in self._run_directories():
+            if logs.name in {'Audit_' + digest, 'run-audit-' + digest}:
+                return logs
+        if self._batch_required:
+            return self.batch.selected / '02_Audit' / ('Audit_' + digest)
+        return self.runs_dir / ('run-audit-' + digest)
+
+    def _stored_run_busy(self, repo, logs):
+        def activity(target):
+            recorded = read_run(logs)
+            state = recorded.get('state')
+            if state is None:
+                return (logs / 'state.json').exists()
+            if state.get('repo') != str(target):
+                return False
+            result = state.get('final_verification_result')
+            return (state.get('status') not in {'stopped', 'completed', 'failed'}
+                    or bool(recorded.get('summary', {}).get('execution_open'))
+                    or isinstance(result, dict) and result.get('status') in {'prepared', 'running'})
+        return repository_busy(repo, logs / '__no_runs__', selected_repo=repo,
+                               selected_logs=logs, selected_activity=activity)
+
     def _other_active_run(self) -> bool:
-        if not self.runs_dir.is_dir(): return False
-        for metadata in self.runs_dir.glob("run-*/desktop-run.json"):
-            try:
-                item = json.loads(metadata.read_text(encoding="utf-8"))
-                if not isinstance(item, dict):
-                    continue
-                # A stopped record's PID is historical and may have been reused.
-                if item.get("status") not in {"launching", "running"}:
-                    continue
-                pid = item.get("pid")
-                # A launch intent with no persisted PID is deliberately
-                # unresolved: Popen may have succeeded immediately before the
-                # metadata write failed. Treat it as active so another
-                # controller cannot create duplicate work. A running record
-                # with malformed/missing PID is equally ambiguous.
-                if not self._valid_pid(pid):
+        try:
+            for logs in self._run_directories():
+                if logs == self.logs:
+                    continue  # Selected activity is checked independently.
+                if self.repo is not None and self._stored_run_busy(self.repo, logs):
                     return True
-                if self._pid_active(pid) and pid != getattr(self.process, "pid", None): return True
-            except (OSError, ValueError, TypeError):
-                # A damaged launch record cannot establish that the child is idle.
-                return True
-        return False
+            return False
+        except (OSError, ValueError, TypeError, KeyError):
+            return True
 
     def _selected_run_active(self) -> bool:
         """Check the selected run's own persisted child PID, wherever its logs live."""
@@ -530,6 +579,8 @@ class DesktopController:
                     raise ValueError("The selected run's child process is still active. Wait for it to stop before resuming.")
                 if self._other_active_run(): raise ValueError("An earlier desktop run is still active. Reopen its logs and wait for it to stop.")
                 self._validate()
+                if self._batch_required and auto_push:
+                    raise ValueError('New batch runs do not authorize auto-push.')
                 if type(auto_push) is not bool or (auto_push and not self.repository):
                     raise ValueError("Auto-push requires an explicitly selected managed GitHub repository.")
                 if not 1 <= attempts <= 10: raise ValueError("Attempts must be between 1 and 10.")
@@ -543,7 +594,7 @@ class DesktopController:
                     raise ValueError(approval.get("error") or "Start requires a verified APPROVE audit for these exact inputs.")
                 approved_audit = approval["directory"]
                 runs_dir.mkdir(parents=True, exist_ok=True)
-                logs = runs_dir / ("run-" + uuid.uuid4().hex)
+                logs = runs_dir / (("Run_" if self._batch_required else "run-") + uuid.uuid4().hex)
                 logs.mkdir(exist_ok=False)
                 self.logs = logs
                 self.process_history = []
@@ -570,6 +621,7 @@ class DesktopController:
                     raise ValueError("Select the original repository, plan, and existing run logs first.")
                 if not 1 <= attempts <= 10:
                     raise ValueError("Attempts must be between 1 and 10.")
+                verify_imported_plan(self.plan)
                 _, plan_sha = load_tasks(self.plan)
                 # Resume permits dirty/staged work for runner reconciliation, but keeps branch gate.
                 check = self.preflight()
