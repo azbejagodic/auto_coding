@@ -40,6 +40,10 @@ let evidenceReads = 0;
 let snapshotReads = 0;
 let pendingSnapshot = null;
 const api = {
+  choose_batch_parent: async () => ({ok:true, path:'C:/batches'}),
+  choose_batch: async () => ({ok:true, cancelled:true}),
+  create_batch: async (parent, name) => { calls.push(['create_batch', parent, name]); return {ok:true, path:parent + '/' + name}; },
+  save_batch: async (parent, selected) => { calls.push(['save_batch', parent, selected]); data.controller.batch = {parent, selected, ready:true}; return {ok:true}; },
   apply_configuration: async profile => { calls.push(['apply_configuration', profile]); data.controller.configuration_ready = true; data.controller.configuration = profile; return {ok:true}; },
   github_repositories: async () => ({ok:true, available:false, repositories:[], message:'Enter OWNER/REPO manually; Git authentication remains available.'}),
   connect_github: async repository => { calls.push(['connect_github', repository]);
@@ -88,6 +92,23 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await click('nav-configuration'); assert(!get('configuration').hidden);
   await click('nav-dashboard'); assert(get('configuration').hidden);
   data.controller.preflight.errors = [];
+  // Parent and newly created batch are drafts until explicit Save; polling preserves them.
+  data.controller.batch = {parent:'C:/old', selected:'C:/old/saved', ready:true};
+  await poll();
+  await click('choose-batch-parent');
+  assert.equal(get('batch-parent').value, 'C:/batches');
+  assert.equal(data.controller.batch.selected, 'C:/old/saved');
+  get('batch-name').value = 'Custom batch';
+  await click('create-batch');
+  assert.deepEqual(calls.at(-1), ['create_batch', 'C:/batches', 'Custom batch']);
+  assert.equal(get('batch-selected').value, 'C:/batches/Custom batch');
+  assert.equal(data.controller.batch.selected, 'C:/old/saved');
+  await click('choose-batch');
+  assert.equal(get('batch-selected').value, 'C:/batches/Custom batch', 'Cancelled picker preserves draft');
+  assert(get('message').textContent.includes('Cancelled'));
+  await click('save-batch');
+  assert.deepEqual(calls.at(-1), ['save_batch', 'C:/batches', 'C:/batches/Custom batch']);
+  assert.equal(data.controller.batch.selected, 'C:/batches/Custom batch');
   // Native Browse and contextual settings; no launch on selection.
   await click('browse-plan');
   assert.equal(calls.at(-1)[0], 'select_plan');
@@ -297,6 +318,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await click('nav-configuration'); assert(!get('configuration').hidden);
   assert.equal(calls.length, beforeActiveBrowse, 'Active-run Browse cannot change selections; Configuration remains independently accessible');
   assert(get('browse-project').disabled && get('open-run').disabled);
+  assert(get('save-batch').disabled && get('create-batch').disabled && get('choose-batch-parent').disabled);
   await click('configuration-done');
   delete data.controller.stop_identity; await poll(); assert(get('stop').disabled);
   data.controller.stop_identity = {run_id:'cli-run', generation:0};

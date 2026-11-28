@@ -70,7 +70,12 @@ nav{flex-shrink:0;display:flex;gap:8px;margin-bottom:14px}nav button{font-size:1
 <button id="configure-error" class="error-link" hidden>Review configuration</button>
 </div>
 <section id="configuration" class="configuration-page" aria-label="Configuration" hidden>
-<h1>Configuration</h1><p id="configuration-readiness" class="notice" role="status" aria-live="polite"></p><h2>Project &amp; Git branch</h2>
+<h1>Configuration</h1>
+<h2>Local batch storage</h2><p>Create a new batch or select an existing batch, then Save. Changing the parent alone does not change the saved batch.</p>
+<label for="batch-parent">Parent folder</label><input id="batch-parent" readonly><button id="choose-batch-parent">Choose parent folder</button>
+<label for="batch-name">New batch name</label><input id="batch-name" maxlength="120"><button id="create-batch">Create batch</button>
+<label for="batch-selected">Batch to save</label><input id="batch-selected" readonly><button id="choose-batch">Select existing batch</button><button id="save-batch">Save batch selection</button>
+<p id="batch-status" role="status" aria-live="polite"></p><p id="configuration-readiness" class="notice" role="status" aria-live="polite"></p><h2>Project &amp; Git branch</h2>
 <p>Choose a target checkout and feature branch, or select saved run logs. Selection never launches work. Apply your selections before launching. Audit approval is a separate requirement.</p>
 <div class="controls"><button id="browse-project">Choose checkout</button><button id="open-run">Select saved run / audit logs</button></div><p id="project-path"></p><p id="run-folder"></p>
 <div class="controls"><select id="github-branch" aria-label="Feature branch"></select><button id="select-branch">Select branch</button><button id="new-branch">New branch</button><button id="fetch-github">Fetch branches</button></div>
@@ -116,7 +121,16 @@ function modelEfforts(role, selected, restoring = false) {
     const unavailable = el('option', 'Unavailable saved effort: ' + selected); unavailable.value = ''; list.append(unavailable); list.value = '';
   } else list.value = model?.efforts.includes(selected) ? selected : model?.default || '';
 }
+let batchRendered = false;
 function renderConfiguration(c) {
+  if (c.batch) {
+    if (!batchRendered) {
+      get('batch-parent').value = c.batch.parent || '';
+      get('batch-selected').value = c.batch.selected || '';
+      batchRendered = true;
+    }
+    get('batch-status').textContent = c.batch.error || ('Saved batch: ' + c.batch.selected);
+  }
   const signature = JSON.stringify([c.models, c.configuration]);
   if (signature !== configurationSignature) {
     const p = configurationDirty ? profile() : c.configuration || {};
@@ -136,7 +150,7 @@ function renderConfiguration(c) {
   get('configuration-readiness').textContent = configurationDirty ? 'Unsaved changes. Apply configuration before launching.' : c.configuration_reason || 'Configuration required.';
   get('catalog-status').textContent = c.catalog_error || ((c.models || []).length ? 'Authenticated CLI capabilities. Availability is revalidated at launch.' : 'Choose checkout, then refresh models. No custom-ID fallback is supported.');
 }
-const controls = ['github-repo','connect-github','list-github','github-repositories','github-branch','select-branch','new-branch','fetch-github','branch-name','branch-base','branch-base-confirm','create-branch','cancel-branch','push-approved','browse-project','browse-plan','open-run','attempts','audit-model','audit-goal','auto-push','model-a','model-b','effort-a','effort-b','refresh-models','apply-configuration'];
+const controls = ['choose-batch-parent','batch-name','create-batch','choose-batch','save-batch','github-repo','connect-github','list-github','github-repositories','github-branch','select-branch','new-branch','fetch-github','branch-name','branch-base','branch-base-confirm','create-branch','cancel-branch','push-approved','browse-project','browse-plan','open-run','attempts','audit-model','audit-goal','auto-push','model-a','model-b','effort-a','effort-b','refresh-models','apply-configuration'];
 function validateAttempts() {
   const input = get('attempts'), value = input.value.trim(), number = Number(value);
   const valid = /^\d+$/.test(value) && Number.isInteger(number) && number >= 1 && number <= 10;
@@ -327,6 +341,8 @@ async function workspaceAction(method, args, button) {
   try {
     if (refreshing) await refreshing;
     const result = await window.pywebview.api[method](...args);
+    if (result.ok && result.path && method === 'choose_batch_parent') get('batch-parent').value = result.path;
+    if (result.ok && result.path && ['choose_batch','create_batch'].includes(method)) get('batch-selected').value = result.path;
     if (method === 'apply_configuration' && result.ok) configurationDirty = false;
     if (method === 'github_repositories') {
       const list = document.getElementById('github-repositories'); list.replaceChildren();
@@ -335,7 +351,7 @@ async function workspaceAction(method, args, button) {
       list.hidden = !result.available;
     }
     if (result.ok && method === 'create_github_branch') document.getElementById('branch-form').hidden = true;
-    message(result.error || result.message || (result.ok ? (method === 'push_approved_commits' ? 'Approved checkpoints remotely published. No merge to main.' : 'Selection updated. No work launched.') : 'Action failed.'), !result.ok);
+    message(result.cancelled ? 'Cancelled. Saved selections unchanged.' : result.error || result.message || (result.ok ? (method === 'push_approved_commits' ? 'Approved checkpoints remotely published. No merge to main.' : 'Selection updated. No work launched.') : 'Action failed.'), !result.ok);
   } catch (error) { message('Workspace action failed: ' + error, true); }
   finally {
     busy = false; ready = false; updateControls(); ready = true;
@@ -357,6 +373,10 @@ document.getElementById('branch-base-confirm').onchange = updateControls;
 document.getElementById('create-branch').onclick = () => workspaceAction('create_github_branch', [latest?.controller?.repository, document.getElementById('branch-name').value.trim(), document.getElementById('branch-base').value, document.getElementById('branch-base-confirm').checked === true], 'create-branch');
 document.getElementById('push-approved').onclick = () => workspaceAction('push_approved_commits', [], 'push-approved');
 
+get('choose-batch-parent').onclick = () => workspaceAction('choose_batch_parent', [], 'choose-batch-parent');
+get('choose-batch').onclick = () => workspaceAction('choose_batch', [], 'choose-batch');
+get('create-batch').onclick = () => workspaceAction('create_batch', [get('batch-parent').value, get('batch-name').value], 'create-batch');
+get('save-batch').onclick = () => workspaceAction('save_batch', [get('batch-parent').value, get('batch-selected').value], 'save-batch');
 get('attempts').oninput = dirtyConfiguration;
 get('audit-model').onchange = dirtyConfiguration;
 get('audit-model').oninput = dirtyConfiguration;
@@ -473,6 +493,33 @@ class Bridge:
                 self._selection_error = str(exc)
                 return self._failure(exc)
 
+    def _batch_dialog(self, kind):
+        with self._lock:
+            try:
+                status = self._controller.job_status()
+                if status['active'] is not False or status.get('uncertain'):
+                    raise ValueError('Batch selection is locked while execution is active or uncertain.')
+                if self._dialogs is None:
+                    raise ValueError('Native dialogs are unavailable.')
+                path = self._dialogs.choose(kind)
+                return {'ok': True, 'path': path} if path else {'ok': True, 'cancelled': True}
+            except (OSError, ValueError) as exc:
+                return self._failure(exc)
+
+    def choose_batch_parent(self):
+        return self._batch_dialog('batch-parent')
+
+    def choose_batch(self):
+        return self._batch_dialog('batch')
+
+    def create_batch(self, parent, name):
+        with self._lock:
+            return self._controller.configure_batch('create', parent=parent, name=name)
+
+    def save_batch(self, parent, selected):
+        with self._lock:
+            return self._controller.configure_batch('save', parent=parent, selected=selected)
+
     def select_repo(self, path=None):
         return self._select("repo", path)
 
@@ -557,6 +604,8 @@ class Bridge:
                 status = dict(self._controller.job_status())
                 if hasattr(self._controller, "audit_status"):
                     status["audit"] = self._controller.audit_status()
+                if hasattr(self._controller, 'batch_status'):
+                    status['batch'] = self._controller.batch_status()
                 paths = self._controller.selected_paths()
                 errors = {}
                 for name in ("repo", "plan", "logs"):

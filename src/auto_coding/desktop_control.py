@@ -1,6 +1,6 @@
 """Small process controller for the existing local-only simple_run CLI.
 
-Default run storage is ``LocalAppData/AutoCoding/runs``. Closing the desktop window leaves
+New desktop runs use an explicitly saved local batch. Closing the desktop window leaves
 the child process running; it is never silently terminated. Reopen a run by
 selecting its directory and use poll()/snapshot() to observe it.
 """
@@ -17,7 +17,7 @@ import uuid
 
 from auto_coding.desktop_reader import read_run
 from auto_coding.simple_run import PilotError, load_tasks
-from auto_coding.github_workspace import (GitHubWorkspaceManager, storage_root, serialized_launch,
+from auto_coding.github_workspace import (GitHubWorkspaceManager, serialized_launch,
     managed_lock, reserve_job, cancel_reservation)
 from auto_coding.process_runner import bounded_run
 from auto_coding.repository_activity import repository_busy
@@ -27,13 +27,21 @@ from auto_coding.run_launcher import launch_runner
 from auto_coding import plan_audit, simple_run
 from auto_coding.reviewer_permissions import check_audit_model
 from auto_coding.model_catalog import load_catalog, validate_profile
+from auto_coding.batch_storage import BatchStorage, SOURCE, create_batch
+from auto_coding.desktop_settings import settings_root, safe_path
 
 MAX_SETTINGS_BYTES = 64 * 1024
 
 
 class DesktopController:
     def __init__(self, runs_dir: str | Path | None = None):
-        self.runs_dir = Path(runs_dir or (storage_root() / "runs")).expanduser().resolve()
+        self.runs_dir = Path(runs_dir or (settings_root() / "runs")).expanduser().resolve()
+        # Explicit storage remains supported for headless/legacy consumers.
+        self.settings_path = (self.runs_dir.parent if runs_dir is not None else settings_root()) / 'desktop-settings.json'
+        self.batch = BatchStorage(self.settings_path.with_name('batch-settings.json'))
+        self._batch_required = runs_dir is None
+        if self._batch_required and self.batch.status()['ready']:
+            self.runs_dir = self.batch.selected / '03_Runs'
         self.repo: Path | None = None
         self.repository = None
         self.plan: Path | None = None
@@ -50,6 +58,33 @@ class DesktopController:
         self.catalog = []
         self.catalog_error = 'Choose a checkout and refresh Codex models.'
         self._configuration_identity = None
+
+    def batch_status(self):
+        return self.batch.status((self.repo,) if self.repo else ())
+
+    def configure_batch(self, action, parent=None, name=None, selected=None):
+        try:
+            status = self.job_status()
+            if status['active'] is not False or status.get('uncertain'):
+                raise ValueError('Batch selection is locked while execution is active or uncertain.')
+            forbidden = (self.repo,) if self.repo else ()
+            if action == 'create':
+                path = create_batch(parent, name, forbidden)
+                return {'ok': True, 'path': str(path), 'message': 'Batch created. Save to use it.'}
+            if action != 'save':
+                raise ValueError('Unsupported batch action.')
+            self.batch.save(parent, selected, forbidden)
+            self.runs_dir = self.batch.selected / '03_Runs'
+            self._batch_required = True
+            return {'ok': True, 'message': 'Batch selection saved.'}
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return {'ok': False, 'error': str(exc)}
+
+    def _require_batch(self):
+        if self._batch_required:
+            self.batch.require((self.repo,) if self.repo else ())
+            if self.runs_dir != self.batch.selected / '03_Runs':
+                raise ValueError('Batch storage selection changed. Save again.')
 
     def refresh_models(self):
         try:
@@ -81,6 +116,7 @@ class DesktopController:
 
     def configuration_status(self):
         try:
+            self._require_batch()
             identity = self.configuration_identity()
             validate_profile(self.configuration, self.catalog)
             if identity != self._configuration_identity:
@@ -108,8 +144,9 @@ class DesktopController:
             if self.configuration_identity() != identity:
                 raise ValueError('Selection changed while checking models. Review and apply again.')
             # Controller-owned, non-secret storage; never write into the target.
-            path = self.runs_dir.parent / 'desktop-settings.json'
-            if path.resolve().is_relative_to(self.repo):
+            path = self.settings_path
+            safe_path(path)
+            if path.resolve().is_relative_to(self.repo) or path.resolve().is_relative_to(SOURCE):
                 raise ValueError('Settings storage must be outside the target checkout.')
             path.parent.mkdir(parents=True, exist_ok=True)
             if path.is_symlink():
@@ -137,9 +174,10 @@ class DesktopController:
     def load_configuration(self):
         """Restore choices only after the user explicitly selects the same identity."""
         try:
-            path = self.runs_dir.parent / 'desktop-settings.json'
+            path = self.settings_path
             if (self.repo is None or path.resolve().is_relative_to(self.repo)
-                    or path.is_symlink() or path.stat().st_size > MAX_SETTINGS_BYTES):
+                    or path.resolve().is_relative_to(SOURCE)
+                    or safe_path(path).stat().st_nlink != 1 or path.stat().st_size > MAX_SETTINGS_BYTES):
                 return
             with path.open('rb') as stream:
                 raw = stream.read(MAX_SETTINGS_BYTES + 1)
@@ -272,6 +310,7 @@ class DesktopController:
         return result
 
     def _validate(self):
+        self._require_batch()
         if self.repo is None or self.plan is None:
             raise ValueError("Select and validate a repository and plan first.")
         # Revalidate plan on launch; never trust stale UI validation.

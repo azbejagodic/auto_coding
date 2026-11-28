@@ -364,7 +364,8 @@ class DesktopBridgeTests(unittest.TestCase):
                           "job_status", "download_audit", "download_logs", "start", "start_audit", "resume", "stop_after_task", "snapshot", "evidence",
                           "connect_github", "github_repositories", "github_branches",
                           "create_github_branch", "checkout_github_branch", "fetch_github", "push_approved_commits",
-                          "refresh_models", "apply_configuration"})
+                          "refresh_models", "apply_configuration", "choose_batch_parent",
+                          "choose_batch", "create_batch", "save_batch"})
 
     @patch("auto_coding.desktop_control.Popen")
     def test_real_controller_invalid_selections_and_launch_failure(self, popen):

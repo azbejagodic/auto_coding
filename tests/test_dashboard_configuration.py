@@ -114,6 +114,22 @@ class ConfigurationTests(unittest.TestCase):
         self.controller.configuration = None
         self.bridge = Bridge(controller=self.controller, dialogs=Mock())
 
+    def test_batch_changes_keep_model_preferences_independent_and_restorable(self):
+        from auto_coding.batch_storage import create_batch
+        self.assertTrue(self.bridge.apply_configuration(self.profile)['ok'])
+        settings = self.controller.settings_path
+        content = settings.read_bytes()
+        parent = self.root / 'batches'
+        first, second = create_batch(parent, 'first'), create_batch(parent, 'second')
+        for batch in (first, second):
+            self.assertTrue(self.bridge.save_batch(str(parent), str(batch))['ok'])
+            self.assertEqual(self.controller.settings_path, settings)
+            self.assertEqual(settings.read_bytes(), content)
+            self.controller.configuration = None
+            self.controller.load_configuration()
+            self.assertEqual(self.controller.configuration, self.profile)
+            self.assertTrue(self.controller.configuration_status()['ready'])
+
     def test_fresh_configuration_is_separate_from_approval_and_revalidates(self):
         self.assertFalse(self.controller.configuration_status()['ready'])
         with patch.object(self.controller, 'start_audit') as launch:
