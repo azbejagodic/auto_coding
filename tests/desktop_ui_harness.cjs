@@ -66,6 +66,78 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), newContext());
 const flush = async () => { await new Promise(resolve => setImmediate(resolve)); };
 const click = async id => { await get(id).onclick(); await flush(); };
 (async () => {
+  const scenario = process.argv[4];
+  if (scenario) {
+    const refs = [
+      {ref:'refs/heads/main', sha:'a'.repeat(40)},
+      {ref:'refs/heads/unpublished', sha:'b'.repeat(40)},
+      {ref:'refs/remotes/origin/main', sha:'c'.repeat(40)},
+      {ref:'refs/remotes/origin/feature/remote', sha:'d'.repeat(40)}
+    ];
+    data.controller.repo = 'C:/selected'; data.controller.repository = 'owner/repo';
+    data.controller.github = {ok:true, branch:'feature/current', refs};
+    api.github_repositories = async () => { calls.push(['github_repositories']); return {ok:true, available:true, repositories:['owner/repo']}; };
+    api.github_branches = async repo => { calls.push(['github_branches', repo]); return data.controller.github; };
+    api.select_github_ref = async (...args) => {
+      calls.push(['select_github_ref', ...args]);
+      data.controller.github.branch = args[1]; data.controller.start_ready = false;
+      data.controller.audit = {status:'Not audited'};
+      return {ok:true, selection:{branch:args[1]}};
+    };
+    api.save_publication_preference = async value => { calls.push(['save_publication_preference', value]); data.controller.publication_preference = value; return {ok:true}; };
+    await listeners.pywebviewready(); await flush();
+    if (scenario === 'discovery') {
+      await click('github-discover');
+      assert.deepEqual(get('github-discovered').children.map(x => x.value), ['owner/repo']);
+      assert.match(get('github-status').textContent, /Authenticated/);
+      assert.match(get('github-source').children[0].textContent, /Local: refs\/heads\/main/);
+      assert.match(get('github-source').children[2].textContent, /Remote: refs\/remotes\/origin\/main/);
+      assert.notEqual(get('github-source').children[0].textContent, get('github-source').children[2].textContent);
+    } else if (scenario === 'local-base' || scenario === 'remote-base') {
+      get('github-mode').value = 'new'; get('github-mode').onchange();
+      assert(!get('github-new-fields').hidden && get('github-existing-fields').hidden);
+      const index = scenario === 'local-base' ? 1 : 2;
+      get('github-source').value = String(index); get('github-destination').value = 'work/custom';
+      await click('github-create');
+      assert.deepEqual(calls.at(-1), ['select_github_ref','owner/repo','work/custom',refs[index].ref,refs[index].sha,true]);
+      assert.equal(get('github-selected').textContent, 'Selected branch: work/custom');
+      assert(!calls.some(x => /push|fetch/.test(x[0])));
+    } else if (scenario === 'existing') {
+      data.controller.plan = 'C:/plan.json'; data.controller.configuration_ready = true;
+      data.controller.start_ready = true;
+      data.controller.audit = {status:'APPROVE',verified:true,start_approved:true};
+      await poll(); assert(!get('start').disabled);
+      get('github-existing').value = '3'; await click('github-select');
+      assert.deepEqual(calls.at(-1), ['select_github_ref','owner/repo','feature/remote',refs[3].ref,refs[3].sha,false]);
+      assert(get('start').disabled && get('approval-indicator').className === 'indicator');
+    } else if (scenario === 'cancel-collision-offline') {
+      get('github-source').value = '1'; get('github-destination').value = 'work/custom';
+      api.select_github_ref = async () => ({ok:true,cancelled:true});
+      await click('github-create'); assert.match(get('github-status').textContent, /Cancelled/);
+      assert.equal(get('github-selected').textContent, 'Selected branch: feature/current');
+      api.select_github_ref = async () => ({ok:false,error:'Branch name collides'});
+      await click('github-create'); assert.match(get('github-status').textContent, /collides/);
+      api.github_repositories = async () => ({ok:true,available:false,repositories:[],message:'Offline. Authenticate or choose local checkout.'});
+      await click('github-discover'); assert.match(get('github-status').textContent, /Offline/);
+      assert.equal(data.controller.repo, 'C:/selected');
+      data.controller.repository = null; await poll(); assert.match(get('github-connection').textContent, /Local-only/);
+    } else if (scenario === 'locked') {
+      for (const status of [{active:true}, {active:null,uncertain:true}, {active:false,uncertain:true}]) {
+        Object.assign(data.controller, status); await poll();
+        for (const id of ['github-mode','github-existing','github-repository','github-source','github-destination','github-discover','github-connect','github-local','github-associate','github-refs','github-fetch','github-create','github-select','github-publish','github-retry']) assert(get(id).disabled, id);
+        const count = calls.length; await click('github-discover'); await click('github-select');
+        assert.equal(calls.length, count);
+      }
+    } else if (scenario === 'opt-in') {
+      assert.equal(get('github-publish').checked, false);
+      get('github-publish').checked = true; await get('github-publish').onchange();
+      assert.deepEqual(calls.at(-1), ['save_publication_preference',true]);
+      await poll(); assert(get('github-publish').checked);
+      assert(!calls.some(x => /push_approved|start/.test(x[0])));
+    } else throw Error('Unknown scenario');
+    console.log('UI06 repository scenario passed: ' + scenario);
+    return;
+  }
   assert(get('start').disabled);
   await listeners.pywebviewready(); await flush();
   assert(calls.some(call => call[0] === 'discover_models'), 'Startup discovers without Refresh');
@@ -421,7 +493,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
   api.select_github_ref = async (...args) => { calls.push(['select_github_ref', ...args]); return {ok:true, cancelled:true}; };
   get('github-repository').value = 'owner/repo';
   await click('github-refs');
-  assert.deepEqual(get('github-source').children.map(n => n.textContent), refs.map(ref => ref.ref + ' @ ' + ref.sha));
+  assert.deepEqual(get('github-source').children.map(n => n.textContent), refs.map(ref => (ref.ref.startsWith('refs/heads/') ? 'Local: ' : 'Remote: ') + ref.ref + ' @ ' + ref.sha));
   get('github-source').value = '1'; get('github-destination').value = 'work/custom';
   await click('github-create');
   assert.deepEqual(calls.at(-1), ['select_github_ref', 'owner/repo', 'work/custom', refs[1].ref, refs[1].sha, true]);

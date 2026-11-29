@@ -65,6 +65,18 @@ class ExactRefTests(unittest.TestCase):
                     self.assertIn(text, message)
         self.assertFalse(any('fetch' in cmd or 'push' in cmd for cmd in self.calls))
 
+    def test_non_origin_remote_base_is_discovered_and_confirmation_names_head(self):
+        current_head = self.commit('current.txt', 'Current checkout differs from base')
+        self.git(self.repo, 'update-ref', 'refs/remotes/upstream/unpublished-base', self.initial)
+        refs = self.bridge.github_branches('owner/repo')['refs']
+        self.assertIn({'ref': 'refs/remotes/upstream/unpublished-base', 'sha': self.initial}, refs)
+        self.assertTrue(self.select('refs/remotes/upstream/unpublished-base', 'work/upstream')['ok'])
+        message = self.dialogs.confirm.call_args.args[0]
+        self.assertIn('Current checkout HEAD: ' + current_head, message)
+        self.assertIn('Commit SHA: ' + self.initial, message)
+        self.assertIn('refs/remotes/upstream/unpublished-base', message)
+        self.assertFalse(any('fetch' in cmd or 'push' in cmd for cmd in self.calls))
+
     def test_divergent_same_name_refs_are_visible_and_require_exact_choice(self):
         self.git(self.repo, 'branch', 'same')
         self.git(self.repo, 'update-ref', 'refs/remotes/origin/same', self.initial)

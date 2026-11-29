@@ -373,6 +373,32 @@ class DesktopController:
         self._configuration_identity = None
         return {'ok': True, 'repository': identity, 'path': str(self.repo)}
 
+    def publication_preference(self):
+        path = self.settings_path.with_name('publication-preference.json')
+        try:
+            path = safe_path(path)
+            if path.is_relative_to(SOURCE) or (self.repo and path.is_relative_to(self.repo)):
+                return False
+            saved = read_settings(path)
+            return saved == {'version': 1, 'enabled': True}
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def save_publication_preference(self, enabled):
+        try:
+            status = self.job_status()
+            if status['active'] is not False or status.get('uncertain'):
+                raise ValueError('Publication preference is locked while active or uncertain.')
+            if type(enabled) is not bool:
+                raise ValueError('Publication preference must be a boolean.')
+            write_settings(self.settings_path.with_name('publication-preference.json'),
+                           {'version': 1, 'enabled': enabled},
+                           forbidden=(SOURCE, *([self.repo] if self.repo else [])))
+            self._publication_consent = None
+            return {'ok': True, 'message': 'Preference saved. Exact native run authorization is still required.'}
+        except (OSError, ValueError, TypeError) as exc:
+            return {'ok': False, 'error': str(exc)}
+
     def publication_choice(self):
         if not self.repository or not self.repo:
             raise ValueError('Select a verified GitHub checkout before authorizing publication.')

@@ -56,6 +56,7 @@ h1{font-size:25px;line-height:1.5;margin:0 0 14px;color:#ddd}
 .model-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px}
 .model-column{min-width:0}.model-column h3{font-size:18px;margin:18px 0 0}
 nav{flex-shrink:0;display:flex;gap:8px;margin-bottom:14px}nav button{font-size:16px;padding:8px 18px}nav [aria-current=page]{background:#202020;border-color:#777}
+.repository-panel{font-size:15px}.repository-panel h2{font-size:22px;margin:0}.repository-panel label{display:block;margin-top:8px}.repository-panel input:not([type=checkbox]),.repository-panel select{background:#161616;border:1px solid #555;border-radius:8px;padding:6px;max-width:100%}.repository-panel button{font-size:15px;padding:6px 14px}.repository-panel .controls{gap:8px;margin-top:8px}
 select{min-width:0;max-width:100%}
 @media(max-width:700px){body{font-size:16px;padding:12px}.model-grid{grid-template-columns:1fr}.storage-row{flex-wrap:wrap}.storage-row input{flex-basis:100%}.dashboard{padding:18px 14px;min-height:0}button{font-size:17px;padding:10px 16px}.pill{font-size:16px}.file-row{gap:8px}.selected-file{min-height:60px;padding:10px;gap:8px}.run-summary{gap:12px}.run-summary dd{font-size:21px}.section-divider{margin:26px 0}.unlock{margin-bottom:20px}}
 @media(max-width:400px){.file-row{flex-wrap:wrap}.selected-file{flex-basis:100%}.controls{gap:8px}}
@@ -64,6 +65,20 @@ select{min-width:0;max-width:100%}
 <nav aria-label="App pages"><button id="nav-configuration" aria-controls="configuration" aria-current="page">Configuration</button><button id="nav-dashboard" aria-controls="dashboard-page">Dashboard</button></nav>
 <main id="page-viewport" class="dashboard">
 <div id="dashboard-page" aria-label="Dashboard" hidden>
+<section class="repository-panel" aria-labelledby="repository-title"><h2 id="repository-title">GitHub Repository</h2>
+<p id="github-connection" class="notice" role="status" aria-live="polite"></p>
+<label for="github-repository">Repository (OWNER/REPO)</label><input id="github-repository" list="github-discovered"><datalist id="github-discovered"></datalist>
+<div class="controls"><button id="github-discover">Discover repositories</button><button id="github-connect">Change repository</button><button id="github-local">Choose local checkout</button><button id="github-associate">Associate local checkout</button><button id="github-refs">Read refs</button><button id="github-fetch">Fetch explicitly</button></div>
+<label for="github-mode">Branch choice</label><select id="github-mode"><option value="existing">Existing branch</option><option value="new">New branch</option></select>
+<div id="github-existing-fields"><label for="github-existing">Development branch (protected destinations are rejected)</label><select id="github-existing"></select><button id="github-select">Select Branch</button></div>
+<div id="github-new-fields" hidden><label for="github-source">Base branch (exact local or remote ref and HEAD)</label><select id="github-source"></select>
+<label for="github-destination">New branch name</label><input id="github-destination"><button id="github-create">Create Branch</button></div>
+<p id="github-selected" class="notice" role="status"></p>
+<label><input id="github-publish" type="checkbox"> Automatically push after successful verification</label>
+<p class="notice">Requires native authorization for the exact repository, branch, base and HEAD before the run. Saved preference alone grants no permission.</p>
+<button id="github-retry">Retry saved publication only</button><p id="github-status" class="notice" role="status" aria-live="polite"></p>
+</section>
+<hr class="section-divider">
 <section aria-labelledby="audit-title">
 <h1 id="audit-title">Plan Audit</h1>
 <div class="file-row"><div class="selected-file"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16h16V8zM14 2v6h6M10 10l-3 4 3 4m4-8 3 4-3 4"/></svg><div id="plan-path" tabindex="0" role="textbox" aria-readonly="true" aria-label="Selected JSON file">Selected JSON file</div></div><button id="browse-plan" title="Choose a JSON plan">Browse</button></div>
@@ -96,17 +111,7 @@ select{min-width:0;max-width:100%}
 </div>
 <p id="catalog-status" class="notice" role="status" aria-live="polite"></p><p id="model-preferences-status" class="notice" role="status" aria-live="polite"></p><p id="configuration-readiness" class="notice" role="status" aria-live="polite"></p><p id="configuration-status" class="notice" role="status" aria-live="polite"></p>
 </section>
-<hr class="section-divider">
-<section aria-labelledby="repository-title"><h2 id="repository-title">Repository &amp; Branch</h2>
-<label for="github-repository">GitHub OWNER/REPO</label><input id="github-repository" list="github-discovered"><datalist id="github-discovered"></datalist>
-<div class="controls"><button id="github-discover">Discover repositories</button><button id="github-connect">Open managed checkout</button><button id="github-local">Choose local checkout</button><button id="github-associate">Use selected local checkout</button></div>
-<div class="controls"><button id="github-refs">Read local refs</button><button id="github-fetch">Fetch explicitly</button></div>
-<label for="github-source">Exact source ref and commit (local refs include unpublished branches)</label><select id="github-source"></select>
-<label for="github-destination">Development destination branch</label><input id="github-destination">
-<div class="controls"><button id="github-create">Create from selected commit</button><button id="github-select">Select existing development branch</button></div>
-<label><input id="github-publish" type="checkbox"> Publish after final full Sandbox success (native authorization required before coding)</label>
-<button id="github-retry">Retry saved publication only</button><p id="github-status" class="notice" role="status"></p>
-</section>
+
 </section></main>
 <script>
 const get = id => document.getElementById(id);
@@ -182,7 +187,7 @@ function updateControls() {
   const c = latest?.controller || {}, audit = c.audit || {};
   const locked = busy || !ready || c.active !== false || c.uncertain;
   controls.forEach(id => { get(id).disabled = locked; });
-  ['github-repository','github-source','github-destination','github-discover','github-connect','github-local','github-associate','github-refs','github-fetch','github-create','github-select','github-publish','github-retry'].forEach(id => { get(id).disabled = locked; });
+  ['github-mode','github-existing','github-repository','github-source','github-destination','github-discover','github-connect','github-local','github-associate','github-refs','github-fetch','github-create','github-select','github-publish','github-retry'].forEach(id => { get(id).disabled = locked; });
   get('browse-plan').disabled = locked;
   get('browse-plan').title = c.active !== false || c.uncertain
     ? 'Selections are locked while running or process status is uncertain'
@@ -234,6 +239,7 @@ function render(data) {
   latest = data;
   const c = data.controller || {};
   renderConfiguration(c);
+  renderRepository(c);
   get('plan-path').textContent = c.plan || 'Selected JSON file';
   const git = c.preflight || {};
   const count = data.task_count ?? c.task_count;
@@ -348,40 +354,90 @@ get('effort-audit').onchange = dirtyConfiguration;
   get('effort-' + role).onchange = dirtyConfiguration;
 });
 get('save-models').onclick = () => workspaceAction('save_model_preferences', [preferences()], 'save-models');
-let githubRefs = [];
+let githubRefs = [], repositorySignature = null, publicationPreferenceRendered = false;
+const githubRepo = () => (get('github-repository').value || '').trim();
+function renderRefs(refs) {
+  githubRefs = refs;
+  ['github-source','github-existing'].forEach(id => {
+    const list = get(id), previous = list.value; list.replaceChildren();
+    refs.forEach((ref, index) => {
+      const label = (ref.ref.startsWith('refs/heads/') ? 'Local: ' : 'Remote: ') + ref.ref + ' @ ' + ref.sha;
+      const option = el('option', label); option.value = String(index); list.append(option);
+    });
+    list.value = refs[Number(previous)] ? previous : refs.length ? '0' : '';
+  });
+}
+function renderRepository(c) {
+  const signature = JSON.stringify([c.repo, c.repository]);
+  if (signature !== repositorySignature) {
+    repositorySignature = signature;
+    get('github-repository').value = c.repository || '';
+    renderRefs([]);
+  }
+  if (c.github?.ok && JSON.stringify(c.github.refs) !== JSON.stringify(githubRefs)) renderRefs(c.github.refs || []);
+  if (c.github && !c.github.ok) renderRefs([]);
+  get('github-connection').textContent = c.repository
+    ? 'GitHub checkout: ' + c.repository + ' / ' + c.repo + '. Authentication is checked by Discover or explicit network actions.' + (c.github?.error ? ' Checkout unavailable: ' + c.github.error : '')
+    : c.repo ? 'Local-only checkout: ' + c.repo + '. GitHub is optional; associate this checkout to use GitHub branch controls.'
+    : 'Disconnected. Choose a local checkout or discover and select a GitHub repository.';
+  get('github-selected').textContent = 'Selected branch: ' + (c.github?.branch || c.preflight?.branch || 'none');
+  if (!publicationPreferenceRendered) {
+    get('github-publish').checked = c.publication_preference === true;
+    publicationPreferenceRendered = true;
+  }
+}
 async function githubAction(method, args) {
-  if (busy || !ready) return;
+  const actions = {
+    github_repositories:(...a) => window.pywebview.api.github_repositories(...a),
+    connect_github:(...a) => window.pywebview.api.connect_github(...a),
+    select_repo:(...a) => window.pywebview.api.select_repo(...a),
+    use_local_github:(...a) => window.pywebview.api.use_local_github(...a),
+    github_branches:(...a) => window.pywebview.api.github_branches(...a),
+    fetch_github:(...a) => window.pywebview.api.fetch_github(...a),
+    select_github_ref:(...a) => window.pywebview.api.select_github_ref(...a),
+    save_publication_preference:(...a) => window.pywebview.api.save_publication_preference(...a),
+    push_approved_commits:(...a) => window.pywebview.api.push_approved_commits(...a)
+  };
+  if (busy || !ready || latest?.controller?.active !== false || latest?.controller?.uncertain || !Object.hasOwn(actions, method)) return;
   busy = true; updateControls();
   try {
-    const result = await window.pywebview.api[method](...args);
-    if (result.refs) {
-      githubRefs = result.refs; get('github-source').replaceChildren();
-      githubRefs.forEach((ref, index) => { const option = el('option', ref.ref + ' @ ' + ref.sha); option.value = String(index); get('github-source').append(option); });
-      get('github-source').value = githubRefs.length ? '0' : '';
-    }
+    const result = await actions[method](...args);
+    if (result.refs) renderRefs(result.refs);
     if (result.repositories) {
       get('github-discovered').replaceChildren();
       result.repositories.forEach(repo => { const option = el('option', repo); option.value = repo; get('github-discovered').append(option); });
     }
-    if (result.selection) get('github-publish').checked = false;
-    get('github-status').textContent = result.cancelled ? 'Cancelled. Checkout and saved selection unchanged.' : result.error || result.message || (result.ok ? 'Selection updated. Read refs before choosing a branch.' : 'Action failed.');
-  } catch (error) { get('github-status').textContent = 'Repository operation failed: ' + error; }
+    get('github-status').textContent = result.cancelled ? 'Cancelled. Checkout and saved selection unchanged.'
+      : result.error || result.message || (method === 'github_repositories' && result.available ? 'Authenticated with gh. Choose a repository.' : result.ok ? 'Selection updated.' : 'Action failed.');
+    if (method === 'save_publication_preference' && !result.ok) get('github-publish').checked = latest?.controller?.publication_preference === true;
+  } catch (error) {
+    if (method === 'save_publication_preference') get('github-publish').checked = latest?.controller?.publication_preference === true;
+    get('github-status').textContent = 'Repository operation failed. Check authentication/connectivity or use a local checkout: ' + error;
+  }
   finally { busy = false; await refresh(false); updateControls(); }
 }
-const githubRepo = () => get('github-repository').value.trim();
 get('github-discover').onclick = () => githubAction('github_repositories', []);
 get('github-connect').onclick = () => githubAction('connect_github', [githubRepo()]);
 get('github-local').onclick = () => githubAction('select_repo', []);
 get('github-associate').onclick = () => githubAction('use_local_github', [githubRepo()]);
 get('github-refs').onclick = () => githubAction('github_branches', [githubRepo()]);
 get('github-fetch').onclick = () => githubAction('fetch_github', [githubRepo()]);
+get('github-mode').value = 'existing';
+get('github-mode').onchange = () => {
+  get('github-new-fields').hidden = get('github-mode').value !== 'new';
+  get('github-existing-fields').hidden = get('github-mode').value === 'new';
+};
 function githubSelect(create) {
-  const selected = githubRefs[Number(get('github-source').value)];
+  const list = get(create ? 'github-source' : 'github-existing');
+  const selected = list.value === '' ? null : githubRefs[Number(list.value)];
   if (!selected) return;
-  githubAction('select_github_ref', [githubRepo(), get('github-destination').value.trim(), selected.ref, selected.sha, create]);
+  const name = create ? get('github-destination').value.trim()
+    : selected.ref.replace(/^refs\/heads\/|^refs\/remotes\/[^/]+\//, '');
+  return githubAction('select_github_ref', [githubRepo(), name, selected.ref, selected.sha, create]);
 }
 get('github-create').onclick = () => githubSelect(true);
 get('github-select').onclick = () => githubSelect(false);
+get('github-publish').onchange = () => githubAction('save_publication_preference', [get('github-publish').checked === true]);
 get('github-retry').onclick = () => githubAction('push_approved_commits', []);
 get('nav-dashboard').onclick = () => navigate('dashboard');
 get('nav-configuration').onclick = configure;
@@ -553,6 +609,11 @@ class Bridge:
         with self._lock:
             return self._github("fetch", repository)
 
+    def save_publication_preference(self, enabled):
+        self._cancel_automatic_start()
+        with self._lock:
+            return self._controller.save_publication_preference(enabled)
+
     def create_github_branch(self, repository, name, base="main", confirmed_base=False):
         # Compatibility signature only: a browser boolean cannot authorize Git.
         return {"ok": False, "error": "Choose a fully qualified source ref and exact SHA, then confirm in the native dialog."}
@@ -575,6 +636,7 @@ class Bridge:
                     return self._dialogs.confirm(
                         f"{'Create' if choice['create'] else 'Select'} development branch?"
                         f"\nRepository: {choice['repository']}\nLocal checkout: {choice['path']}"
+                        f"\nCurrent checkout HEAD: {choice['starting_head']}"
                         f"\nExact source ref: {choice['source_ref']}\nCommit SHA: {choice['base_sha']}"
                         f"\nIntended destination: {choice['destination']}"
                         "\nThe source branch will remain unchanged. Publication requires separate run consent.")
@@ -726,6 +788,7 @@ class Bridge:
                         status['start_reason'] = 'Resume unavailable: ' + str(exc)
                 status["selection_error"] = self._selection_error
                 repository = getattr(self._controller, "repository", None)
+                status["publication_preference"] = self._controller.publication_preference()
                 status["repository"] = repository
                 if repository:
                     status["github"] = self._controller.github("branches", repository)

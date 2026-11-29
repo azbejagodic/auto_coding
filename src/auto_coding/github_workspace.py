@@ -376,7 +376,7 @@ class GitHubWorkspaceManager:
 
     def _exact_refs(self, repo):
         raw = self._git(repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)",
-                        "refs/heads/", "refs/remotes/origin/")
+                        "refs/heads/", "refs/remotes/")
         result = []
         for line in raw.splitlines():
             fields = line.split()
@@ -402,7 +402,7 @@ class GitHubWorkspaceManager:
             self._git(repo, "cat-file", "-e", source_sha + "^{commit}")
             refs = self._exact_refs(repo)
             destination = "refs/heads/" + name
-            remote_selection = (not create and source_ref == 'refs/remotes/origin/' + name
+            remote_selection = (not create and source_ref.startswith('refs/remotes/') and source_ref.split('/', 3)[-1] == name
                                 and not any(item['ref'] == destination for item in refs))
             if create or remote_selection:
                 # Windows ref files and directory prefixes collide case-insensitively.
@@ -411,8 +411,8 @@ class GitHubWorkspaceManager:
                     if remote_selection and item['ref'] == source_ref:
                         continue
                     existing = item["ref"].split("/", 2)[2]
-                    if item["ref"].startswith("refs/remotes/origin/"):
-                        existing = item["ref"][len("refs/remotes/origin/"):]
+                    if item["ref"].startswith("refs/remotes/"):
+                        existing = item["ref"].split("/", 3)[-1]
                     existing = existing.casefold()
                     if target == existing or target.startswith(existing + "/") or existing.startswith(target + "/"):
                         raise WorkspaceError("branch_exists", "Branch name collides with an existing local or remote branch.")
@@ -421,7 +421,7 @@ class GitHubWorkspaceManager:
             before = {"head": self._git(repo, "rev-parse", "HEAD"), **self._status(repo)}
             choice = {"repository": identity, "path": str(repo), "source_ref": source_ref,
                       "base_sha": source_sha, "branch": name, "destination": destination,
-                      "create": create}
+                      "create": create, "starting_head": before["head"]}
             if not callable(confirm):
                 raise WorkspaceError("confirmation", "A trusted native confirmation is required.")
             if confirm(dict(choice)) is not True:
@@ -527,7 +527,7 @@ class GitHubWorkspaceManager:
             raw = self._command(["gh", "repo", "list", "--limit", "100", "--json", "nameWithOwner"])
             return {"available": True, "repositories": [normalize_repository(item["nameWithOwner"])[0] for item in json.loads(raw)]}
         except (WorkspaceError, ValueError, TypeError, KeyError):
-            return {"available": False, "repositories": [], "message": "Enter OWNER/REPO manually; Git authentication remains available."}
+            return {"available": False, "repositories": [], "message": "GitHub discovery unavailable or disconnected. Authenticate with gh auth login or your Git credential manager and retry; local checkout remains usable."}
 
     def _push_check(self, identity, repo, approved, *, runner_owned=False, allow_published=False,
                     reconcile_only=False, starting_head=None):
@@ -608,7 +608,7 @@ class GitHubWorkspaceManager:
         from auto_coding.diagnostic_export import STANDARD, ATTEMPT, RECEIPTS, RESULT, SANDBOX
         evidence_names = set(STANDARD) | set(RECEIPTS) | {
             'batch.json', 'desktop-settings.json', 'batch-settings.json', 'model-preferences.json',
-            'workspace-selection.json', 'publication-authorization.json'}
+            'workspace-selection.json', 'publication-authorization.json', 'publication-preference.json'}
         evidence_dirs = {name.casefold() for name in FOLDERS}
         def prohibited(name):
             parts = name.replace('\\', '/').casefold().split('/')

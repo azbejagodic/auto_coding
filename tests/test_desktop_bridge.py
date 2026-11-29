@@ -32,6 +32,9 @@ class FakeController:
     def preflight(self):
         return {"branch": "feature/test", "clean": True, "errors": []}
 
+    def publication_preference(self):
+        return False
+
     def publication_choice(self):
         return {'repository': 'owner/repo', 'branch': 'feature/test', 'starting_head': 'a' * 40,
                 'source_ref': 'refs/heads/feature/test', 'base_sha': 'a' * 40, 'final_only': True}
@@ -369,7 +372,7 @@ class DesktopBridgeTests(unittest.TestCase):
                          {"select_repo", "select_plan", "open_run", "selected_paths",
                           "start_correcting_audit", "accept_corrected_plan", "job_status", "download_audit", "download_logs", "start", "start_audit", "resume", "stop_after_task", "snapshot", "evidence",
                           "connect_github", "github_repositories", "github_branches",
-                          "create_github_branch", "checkout_github_branch", "fetch_github", "push_approved_commits", "select_github_ref", "use_local_github",
+                          "create_github_branch", "checkout_github_branch", "fetch_github", "push_approved_commits", "select_github_ref", "use_local_github", "save_publication_preference",
                           "refresh_models", "apply_configuration", "discover_models", "save_model_preferences", "choose_batch_parent",
                           "choose_batch", "create_batch", "save_batch"})
 
