@@ -125,11 +125,22 @@ const click = async id => { await get(id).onclick(); await flush(); };
       get('batch-name').value = 'New'; get('batch-name').oninput(); await flush();
       await click('create-batch'); assert.equal(data.controller.batch.selected, null);
       assert.match(get('batch-status').textContent, /Save to use/);
+      assert((await api.batch_draft_status('C:/batches', 'New')).ready);
+      const assertOneDraftNotice = () => {
+        const notices = ['batch-status','configuration-status','configuration-readiness','model-preferences-status','message']
+          .map(id => get(id).textContent).filter(Boolean);
+        assert.equal(notices.length, 1, 'Pending-save draft has one owning local notice');
+        assert.match(notices[0], /Save to use/);
+        assert(!/unavailable|Choose or create/i.test(notices[0]), 'No obsolete missing-batch warning');
+      };
+      assertOneDraftNotice();
       await poll(); await click('nav-dashboard'); await click('nav-configuration');
       assert.match(get('batch-status').textContent, /Save to use/);
+      assertOneDraftNotice();
       assert.equal(get('configuration-status').textContent, ''); assert.equal(get('message').textContent, '');
       await click('save-batch'); assert.equal(data.controller.batch.selected, 'C:/batches/New');
       await poll(); assert(!get('batch-status').textContent.includes('Save to use'));
+      assert(!/unavailable|Choose or create/i.test(get('batch-status').textContent));
       now += 6000; tick(); await poll(); assert.equal(get('batch-status').textContent, '');
       vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), newContext());
       await listeners.pywebviewready(); await flush();
