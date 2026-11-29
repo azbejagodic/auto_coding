@@ -47,6 +47,33 @@ class RepositoryDOMTests(unittest.TestCase):
     def test_optional_publication_saves_preference_without_push(self):
         self.run_scenario('opt-in')
 
+    def test_readable_catalog_labels_preserve_exact_ids(self):
+        self.run_scenario('desktop-model-labels')
+
+    def test_audit_reasoning_save_and_reopen(self):
+        self.run_scenario('desktop-reasoning-reopen')
+
+    def test_incompatible_and_future_efforts_need_explicit_selection(self):
+        self.run_scenario('desktop-incompatible-effort')
+
+    def test_stale_models_and_discovery_failure_never_substitute(self):
+        self.run_scenario('desktop-missing-models')
+
+    def test_duplicate_names_are_actionable_and_rendered_as_text(self):
+        self.run_scenario('desktop-duplicate-safe-text')
+
+    def test_batch_create_save_poll_tabs_and_reopen(self):
+        self.run_scenario('desktop-batch-lifecycle')
+
+    def test_batch_operation_errors_and_drafts_are_independent_of_models(self):
+        self.run_scenario('desktop-batch-errors')
+
+    def test_blockers_persist_and_success_expires_without_duplicates(self):
+        self.run_scenario('desktop-warning-lifetime')
+
+    def test_repair_stage_transitions_keep_original_counter_and_clock(self):
+        self.run_scenario('desktop-stages-counters')
+
 
 class PublicationPreferenceTests(unittest.TestCase):
     def setUp(self):

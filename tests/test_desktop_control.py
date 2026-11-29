@@ -105,7 +105,14 @@ class DesktopControlTests(unittest.TestCase):
     @patch("auto_coding.desktop_control.Popen", side_effect=FakeProcess)
     def test_explicit_auto_push_arguments_and_locked_resume_settings(self, popen):
         self.controller.repository = "owner/repo"
-        self.assertTrue(self.controller.start(auto_push=True)["ok"])
+        # This argv/ownership fixture models the exact native consent. Separate
+        # publication tests exercise discovery and confirmation identity checks.
+        choice = {'repository': 'owner/repo', 'branch': 'feature/test'}
+        with patch.object(self.controller, 'publication_choice', return_value=choice):
+            self.assertFalse(self.controller.start(auto_push=True)['ok'])
+            popen.assert_not_called()
+            self.controller._publication_consent = dict(choice)
+            self.assertTrue(self.controller.start(auto_push=True)["ok"])
         argv = popen.call_args.args[0]
         self.assertEqual(argv[argv.index('--auto-push-repository') + 1], 'owner/repo')
         self.assertEqual(argv[argv.index('--auto-push-branch') + 1], 'feature/test')

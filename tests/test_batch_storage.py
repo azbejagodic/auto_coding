@@ -31,6 +31,34 @@ class BatchStorageTests(unittest.TestCase):
         self.assertIn('Save', self.batch.status()['error'])
         self.assertEqual(self.batch.parent.name, 'AutoCoding')
         self.assertTrue(self.batch.parent.is_absolute())
+        self.assertEqual(self.batch.status()['status'], 'unselected')
+        self.assertNotIn('unavailable', self.batch.status()['error'].lower())
+
+    def test_draft_validation_and_deleted_saved_batch_remain_fail_closed(self):
+        controller = DesktopController(self.root / 'controller' / 'runs')
+        controller.batch = self.batch
+        bridge = Bridge(controller=controller)
+        with patch.object(controller, 'job_status', return_value={'active': False, 'uncertain': False}):
+            first = bridge.create_batch(str(self.parent), 'first')
+            self.assertTrue(first['ok'], first)
+            self.assertIsNone(self.batch.selected)
+            self.assertTrue(bridge.batch_draft_status(str(self.parent), 'first')['ready'])
+            self.assertFalse(bridge.batch_draft_status(str(self.parent), '../invalid')['ready'])
+            self.assertTrue(bridge.save_batch(str(self.parent), first['path'])['ok'])
+            metadata_path = Path(first['path']) / 'batch.json'
+            original = metadata_path.read_bytes()
+            metadata_path.unlink()
+            self.assertEqual(self.batch.status()['status'], 'unavailable')
+            second = bridge.create_batch(str(self.parent), 'second')
+            self.assertTrue(second['ok'], second)
+            result = bridge.save_batch(str(self.parent), second['path'])
+            self.assertFalse(result['ok'], result)
+            self.assertEqual(self.batch.selected, Path(first['path']))
+            self.assertFalse(self.batch.status()['ready'])
+            metadata_path.write_bytes(original)
+            self.assertTrue(bridge.save_batch(str(self.parent), second['path'])['ok'])
+            self.assertTrue(self.batch.status()['ready'])
+            self.assertEqual(storage.BatchStorage(self.settings).selected, Path(second['path']))
 
     def test_create_save_restart_and_parent_draft_does_not_redirect(self):
         path = self.create()

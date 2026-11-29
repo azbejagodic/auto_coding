@@ -117,10 +117,21 @@ select{min-width:0;max-width:100%}
 const get = id => document.getElementById(id);
 let latest = null, busy = false, ready = false, refreshing = null, closed = false;
 function el(tag, text) { const node = document.createElement(tag); if (text !== undefined) node.textContent = String(text); return node; }
-function message(text, error = false) {
-  get('message').textContent = text || '';
-  get('message').className = 'notice ' + (error ? 'red' : 'muted');
-  get('configuration-status').textContent = text || '';
+const notices = new Map();
+function notice(id, text = '', kind = 'muted', transient = false) {
+  const node = get(id), value = String(text || ''), previous = notices.get(id);
+  if (!previous || previous.text !== value || previous.kind !== kind) {
+    if (node.textContent !== value) node.textContent = value;
+    node.className = 'notice ' + kind;
+    notices.set(id, {text:value, kind, until:transient ? Date.now() + 5000 : null});
+  }
+}
+function expireNotices() {
+  for (const [id, item] of notices) if (item.until && Date.now() >= item.until) notice(id);
+}
+function message(text, error = false) { notice('message', text, error ? 'red' : 'muted', !error); }
+function clearActionNotices() {
+  for (const id of ['message','configuration-status']) if (!['red','amber'].includes(notices.get(id)?.kind)) notice(id);
 }
 let configurationDirty = false, configurationSignature = null, selectedBatch = '';
 function navigate(page) {
@@ -131,18 +142,24 @@ function navigate(page) {
   get('nav-configuration').setAttribute('aria-current', page === 'configuration' ? 'page' : 'false');
 }
 function configure() { navigate('configuration'); }
-function dirtyConfiguration() { configurationDirty = true; get('configuration-readiness').textContent = 'Unsaved model choices. Use Save in Models & Reasoning before launching.'; updateControls(); }
+function dirtyConfiguration() { configurationDirty = true; renderConfiguration(latest?.controller || {}); updateControls(); }
 function profile() { return {model_audit:get('audit-model').value, effort_audit:get('effort-audit').value, model_a:get('model-a').value,
   model_b:get('model-b').value, effort_a:get('effort-a').value, effort_b:get('effort-b').value,
   attempts:latest?.controller?.configuration?.attempts ?? 3, goal:latest?.controller?.configuration?.goal ?? ''}; }
 function preferences() { const p = profile(); return {model_audit:p.model_audit, effort_audit:p.effort_audit, model_a:p.model_a, effort_a:p.effort_a, model_b:p.model_b, effort_b:p.effort_b}; }
-function modelEfforts(role, selected, restoring = false) {
+function modelEfforts(role, selected) {
   const model = (latest?.controller?.models || []).find(m => m.model === get(role === 'audit' ? 'audit-model' : 'model-' + role).value);
   const list = get('effort-' + role); list.replaceChildren();
   (model?.efforts || []).forEach(e => { const option = el('option', e); option.value = e; list.append(option); });
-  if (restoring && (!selected || !model?.efforts.includes(selected))) {
-    const unavailable = el('option', selected ? 'Unavailable saved effort: ' + selected : 'Choose supported effort'); unavailable.value = ''; list.append(unavailable); list.value = '';
-  } else list.value = model?.efforts.includes(selected) ? selected : model?.default || '';
+  if (!selected || !model?.efforts.includes(selected)) {
+    const unavailable = el('option', selected ? 'Unavailable saved effort: ' + selected : 'Choose supported effort'); unavailable.value = ''; unavailable.disabled = true; list.append(unavailable); list.value = '';
+  } else list.value = selected;
+}
+function validChoices() {
+  return ['audit','a','b'].every(role => {
+    const model = (latest?.controller?.models || []).find(m => m.model === get(role === 'audit' ? 'audit-model' : 'model-' + role).value);
+    return model?.efforts.includes(get('effort-' + role).value);
+  });
 }
 let batchRendered = false;
 function renderConfiguration(c) {
@@ -153,7 +170,12 @@ function renderConfiguration(c) {
       get('batch-name').value = selectedBatch.split(/[\\/]/).pop() || '';
       batchRendered = true;
     }
-    get('batch-status').textContent = c.batch.error || '';
+    const draft = c.batch_draft, action = notices.get('batch-status');
+    const error = draft && !draft.ready ? draft.error : !draft?.ready ? c.batch.error : '';
+    if (action?.kind === 'red') { /* Keep operation failures until the next batch action. */ }
+    else if (error) notice('batch-status', error, 'amber');
+    else if (draft?.ready) notice('batch-status', 'Batch created or selected. Save to use it.', 'amber');
+    else if (!action?.until) notice('batch-status');
   }
   const signature = JSON.stringify([c.models, c.configuration, c.model_preferences]);
   if (signature !== configurationSignature) {
@@ -163,30 +185,42 @@ function renderConfiguration(c) {
     ['audit','a','b'].forEach(role => {
       const list = get(role === 'audit' ? 'audit-model' : 'model-' + role);
       const selected = p['model_' + role] || '';
-      list.replaceChildren(); const placeholder = el('option', selected ? 'Review selection: ' + selected : 'Choose model'); placeholder.value = ''; list.append(placeholder);
+      list.replaceChildren();
+      if (!(c.models || []).some(m => m.model === selected)) {
+        const placeholder = el('option', 'Choose model'); placeholder.value = ''; placeholder.disabled = true; list.append(placeholder);
+      }
       (c.models || []).forEach(m => {
-        const option = el('option', m.displayName + ' (' + m.model + ')'); option.value = m.model; list.append(option);
+        const option = el('option', m.displayName); option.value = m.model; option.title = m.model;
+        if ((c.models || []).some(other => other.model !== m.model && other.displayName === m.displayName)) option.setAttribute('aria-label', m.displayName + '; model ID ' + m.model);
+        list.append(option);
       });
       list.value = (c.models || []).some(m => m.model === selected) ? selected : '';
     });
-    ['audit','a','b'].forEach(role => modelEfforts(role, p['effort_' + role], true));
+    ['audit','a','b'].forEach(role => modelEfforts(role, p['effort_' + role]));
     configurationSignature = signature;
   }
-  get('configuration-readiness').textContent = configurationDirty ? 'Unsaved model choices. Use Save in Models & Reasoning before launching.' : c.configuration_reason || 'Configuration required.';
-  get('model-preferences-status').textContent = c.preferences_error || '';
-  get('catalog-status').textContent = (c.catalog_error ? c.catalog_error + ' Authenticate the local Codex CLI and restart the application to retry discovery.' : '') || ((c.models || []).length ? '' : 'Discovering models. If unavailable, authenticate the local Codex CLI and restart the application.');
+  const duplicateNames = (c.models || []).some((m, i, all) => all.some((other, j) => i !== j && other.displayName === m.displayName));
+  const hasCatalog = (c.models || []).length > 0;
+  notice('configuration-readiness', !hasCatalog ? '' : duplicateNames ? 'Catalog names are ambiguous. Check option tooltips for exact model IDs before selecting and saving.' : c.preferences_error ? '' : !validChoices() ? 'Select an available model and supported reasoning for each role.' : configurationDirty ? 'Unsaved model choices. Save Models & Reasoning.' : '', 'amber');
+  notice('model-preferences-status', hasCatalog ? c.preferences_error || '' : '', 'amber');
+  const discovering = !hasCatalog && (!c.catalog_error || /^Discovering /i.test(c.catalog_error));
+  notice('catalog-status', discovering ? 'Discovering authenticated Codex models…' : c.catalog_error ? c.catalog_error + ' Authenticate the local Codex CLI and restart the application to retry discovery.' : hasCatalog ? '' : 'Model catalog unavailable. Authenticate the local Codex CLI and restart the application.', discovering ? 'muted' : 'amber');
 }
 const controls = ['choose-batch-parent','batch-name','create-batch','save-batch','browse-plan','audit-model','effort-audit','model-a','model-b','effort-a','effort-b','save-models'];
 function jsonPlan() { return typeof latest?.controller?.plan === 'string' && /\.json$/i.test(latest.controller.plan); }
 function resumable() { return jsonPlan() && latest?.controller?.resume_ready === true; }
 function approved() {
   const c = latest?.controller || {}, a = c.audit || {};
-  return jsonPlan() && c.start_ready === true && a.status === 'APPROVE' && a.verified === true && a.start_approved === true;
+  return jsonPlan() && c.start_ready === true && a.status === 'APPROVE' && a.verified === true && (a.start_approved === true || a.correction_ready === true);
 }
 function updateControls() {
   const c = latest?.controller || {}, audit = c.audit || {};
   const locked = busy || !ready || c.active !== false || c.uncertain;
   controls.forEach(id => { get(id).disabled = locked; });
+  ['audit','a','b'].forEach(role => {
+    get('effort-' + role).disabled = locked || !(c.models || []).some(m => m.model === get(role === 'audit' ? 'audit-model' : 'model-' + role).value);
+  });
+  get('save-models').disabled = locked || !validChoices();
   ['github-mode','github-existing','github-repository','github-source','github-destination','github-discover','github-connect','github-local','github-associate','github-refs','github-fetch','github-create','github-select','github-publish','github-retry'].forEach(id => { get(id).disabled = locked; });
   get('browse-plan').disabled = locked;
   get('browse-plan').title = c.active !== false || c.uncertain
@@ -196,23 +230,34 @@ function updateControls() {
   get('download-audit').disabled = busy || !ready || !c.audit_export_available;
   get('download-logs').disabled = busy || !ready || !latest?.exists;
   const verified = audit.status === 'APPROVE' && audit.verified === true;
-  get('audit-result').textContent = verified ? '\u2713 Approved' : audit.status === 'APPROVE' ? 'Unverified' : audit.status || 'Idle';
-  get('audit-result').className = 'pill ' + (verified ? 'green' : ['REVISE','REJECT','BLOCK','Infrastructure error'].includes(audit.status) ? 'red' : ['Running','Unknown'].includes(audit.status) ? 'amber' : 'muted');
+  const auditLabel = auditPresentation(audit);
+  if (get('audit-result').textContent !== auditLabel) get('audit-result').textContent = auditLabel;
+  get('audit-result').className = 'pill ' + (verified ? 'green' : ['Blocked','Infrastructure error'].includes(auditLabel) ? 'red' : ['Idle','Unverified'].includes(auditLabel) ? 'muted' : 'amber');
   get('approval-indicator').className = 'indicator' + (!locked && !configurationDirty && c.configuration_ready === true && approved() ? ' green' : '');
-  get('audit-error').textContent = c.audit_selection_error || audit.error || (['REVISE','REJECT','BLOCK','Infrastructure error'].includes(audit.status) ? c.audit_reason || 'Audit did not approve this plan. Download the report for details.' : '');
+  notice('audit-error', c.audit_selection_error || audit.error || (['REVISE','REJECT','BLOCK','Infrastructure error'].includes(audit.status) || auditLabel === 'Blocked' ? c.audit_reason || 'Audit did not approve this plan. Download the report for details.' : ''), 'red');
   get('start').disabled = locked || !(resumable() || (!configurationDirty && c.configuration_ready === true && approved()));
   get('start-label').textContent = resumable() ? 'Resume' : 'Start';
-  get('start-reason').textContent = resumable() ? 'Resume uses persisted authorization and identity checks. Pending publication retries the same approved commit first.' : c.start_reason || 'Start requires verified approval for the exact selected inputs and native authorization.';
+  get('start-reason').textContent = !get('start').disabled ? '' : c.start_reason || 'Start requires verified approval for the exact selected inputs and native authorization.';
   get('start').title = get('start-reason').textContent;
   const pendingAudit = c.automatic_start_pending === true;
   get('stop').disabled = busy || !ready || (!pendingAudit && (!c.stop_identity || c.stop_requested || latest?.state?.status === 'completed' || (c.active !== true && !c.uncertain)));
-  get('stop').title = pendingAudit ? 'Cancel automatic Start; the read-only audit finishes normally' : c.stop_requested ? 'Stop after current task: request saved' : 'Stop after current task';
+  get('stop').title = pendingAudit ? audit.correction ? 'Stop correction after the current call and cancel automatic Start' : 'Cancel automatic Start; the read-only audit finishes normally' : c.stop_requested ? 'Stop after current task: request saved' : 'Stop after current task';
+}
+function auditPresentation(audit) {
+  if (audit.verified && audit.status === 'APPROVE') return '\u2713 Approved';
+  const correction = audit.correction;
+  if (correction) {
+    if (correction.status === 'rewrite_invoking') return Number.isInteger(correction.rewrites) && correction.rewrites >= 1 && correction.rewrites <= 5 ? 'Correcting ' + correction.rewrites + '/5' : 'Blocked';
+    if (['audit_invoking','candidate_validated','audited','reserved'].includes(correction.status)) return correction.rewrites > 0 ? 'Re-auditing' : 'Auditing';
+    return correction.status === 'stopped' ? 'Stopped' : 'Blocked';
+  }
+  return ({Running:'Auditing', 'Not audited':'Idle', APPROVE:'Unverified', BLOCK:'Blocked', REJECT:'Blocked', REVISE:'Blocked'})[audit.status] || audit.status || 'Idle';
 }
 function runPresentation(data) {
   const c = data.controller || {}, state = data.state || {};
   if (c.uncertain || (c.active !== false && c.active !== true)) return {label:'Unknown child status', color:'amber'};
-  if (c.active) return {label:state.status === 'stopping' ? 'Stopping' : 'Running', color:'blue'};
-  if (state.publication?.outcome === 'pending') return {label:'Approved locally, push pending', color:'amber'};
+  if (c.active) return {label:state.status === 'stopping' ? 'Stopping' : data.summary?.stage || 'Running', color:'blue'};
+  if (state.publication?.outcome === 'pending') return {label:data.summary?.verification_confirmed === true && state.publication.finished_utc ? 'Verified locally — publication failed' : 'Stopped', color:'amber'};
   if (data.summary?.verification_status === 'failed' || state.status === 'failed') return {label:'Failed', color:'red'};
   if (state.status === 'completed' && data.summary?.completion_confirmed === true) return {label:'Completed', color:'green'};
   if (state.status === 'checkpointing' || state.pending_checkpoint) return {label:'Awaiting recovery', color:'amber'};
@@ -261,13 +306,14 @@ function render(data) {
     document.getElementById('run-task').textContent = data.summary.current + ' / ' + (count ?? '--');
   }
 
-  get('run-status').textContent = runPresentation(data).label;
+  if (get('run-status').textContent !== runPresentation(data).label) get('run-status').textContent = runPresentation(data).label;
   const publication = data.state?.publication, publicationConfig = data.state?.auto_push;
-  get('publication-status').textContent = data.summary?.verification_status === 'passed'
+  const publicationText = data.summary?.verification_confirmed === true
     ? publication?.outcome === 'published'
       ? 'Remote confirmed: ' + (publicationConfig?.repository || '') + ' / ' + (publicationConfig?.branch || '') + ' @ ' + publication.commit + ' (' + publication.finished_utc + ')'
       : 'Final verification passed locally. ' + (publicationConfig ? 'Publication is not confirmed; local commits are preserved.' : 'Automatic publication is off.')
     : publicationConfig ? 'Not published. Waiting for complete final verification.' : '';
+  notice('publication-status', publicationText, publication?.outcome === 'published' ? 'green' : publicationConfig ? 'amber' : 'muted');
   const reconciled = runPresentation(data).label === 'Completed'
     || c.active === false && !c.uncertain && data.state?.status === 'checkpointing';
   const errors = [...(c.repo || c.plan || c.logs ? git.errors || [] : []), ...Object.values(c.validation_errors || {}), c.selection_error, git.resume_error, git.start_error, reconciled ? null : c.error, data.summary?.error];
@@ -275,7 +321,7 @@ function render(data) {
   if (c.logs && data.state_error) errors.push(data.state_error);
   if (c.logs && !data.exists) errors.push('Selected log directory is missing or unavailable.');
   if (configurationDirty || c.configuration_ready !== true) errors.push(configurationDirty ? 'Save model choices in Configuration.' : c.configuration_reason || 'Review Configuration before auditing.');
-  get('progress-error').textContent = [...new Set(errors.filter(Boolean))].join(' ');
+  notice('progress-error', [...new Set(errors.filter(Boolean))].join(' '), 'red');
   if (runPresentation(data).label === 'Completed' && get('message').textContent.startsWith('Launch accepted.')) message('');
   updateControls(); updateElapsed();
 }
@@ -283,7 +329,19 @@ async function refresh(clearMessage = true) {
   if (!ready || busy || closed || document.hidden) return;
   if (refreshing) return refreshing;
   refreshing = (async () => {
-    try { const data = await window.pywebview.api.snapshot(); if (closed || document.hidden) return; if (clearMessage) message(''); render(data); }
+    try { const data = await window.pywebview.api.snapshot();
+      if (batchRendered && data.controller?.batch) {
+        const parent = get('batch-parent').value, name = get('batch-name').value;
+        const saved = data.controller.batch;
+        const normalized = path => String(path || '').replace(/\\/g, '/').toLowerCase();
+        if (normalized(parent + '/' + name) !== normalized(saved.selected) && (name || normalized(parent) !== normalized(saved.parent))) {
+          const draft = await window.pywebview.api.batch_draft_status(parent, name);
+          if (parent === get('batch-parent').value && name === get('batch-name').value) data.controller.batch_draft = draft;
+        }
+      }
+      if (closed || document.hidden) return;
+      if (clearMessage || get('message').textContent.startsWith('Could not load status:')) message('');
+      render(data); }
     catch (error) {
       if (closed || document.hidden) return;
       latest = {...(latest || {}), controller: {...(latest?.controller || {}), active: null, uncertain: true, audit:{status:'Unknown', verified:false}, start_ready:false, audit_ready:false}};
@@ -300,19 +358,20 @@ async function act(method) {
   if (get(button).disabled) return;
   if (method === 'start_audit' && (!latest?.controller?.audit_ready || !get('audit-model').value.trim())) { configure(); message('Auditing requires a compatible Plan Audit model saved in Configuration and a configured target checkout on a feature branch. Supply the checkout with --repo PATH when starting the desktop app; switch its branch with Git before starting the app. Review Dashboard readiness errors for details.', true); return; }
   // A native selection or confirmation can race polling. Wait, then recheck authorization.
-  busy = true; updateControls();
+  clearActionNotices(); busy = true; updateControls();
   try {
     if (refreshing) await refreshing;
     if (launch && (latest?.controller?.active !== false || latest?.controller?.uncertain || (method === 'resume' ? !resumable() : !approved()))) throw Error('Selection or authorization changed. Review current status.');
     const args = launch ? (method === 'start' ? [profile().attempts, get('github-publish').checked === true] : [profile().attempts]) : [];
     if (method === 'stop_after_task') args.push(latest?.controller?.stop_identity);
-    if (method === 'start_audit') args.push(get('audit-model').value.trim(), profile().goal, get('github-publish').checked === true);
-    const result = await window.pywebview.api[method](...args);
+    if (method === 'start_audit') args.push(get('audit-model').value.trim(), profile().goal, get('github-publish').checked === true, true);
+    const result = await window.pywebview.api[method === 'start_audit' ? 'start_correcting_audit' : method](...args);
     if (method === 'select_plan' && result.ok && !result.cancelled) {
       const snapshot = await window.pywebview.api.snapshot(); render(snapshot);
       if (snapshot.controller?.model_preferences && !snapshot.controller.preferences_error && !configurationDirty) await bindModels();
     }
-    message(result.cancelled ? 'Cancelled. No work launched.' : result.error || result.message || result.warning || (method === 'stop_after_task' && result.ok ? 'Stop requested. Current task and safe checkpoint handling finish first.' : result.ok ? launch ? 'Launch accepted. Waiting for durable runner progress.' : method === 'download_audit' ? 'Verified audit report/log exported. No fix artifact was generated.' : '' : result.text || 'Action failed.'), !result.ok);
+    const text = result.cancelled ? 'Cancelled. No work launched.' : result.error || result.message || result.warning || (method === 'stop_after_task' && result.ok ? 'Stop requested. Current task and safe checkpoint handling finish first.' : result.ok ? launch ? 'Launch accepted. Waiting for durable runner progress.' : method === 'download_audit' ? 'Verified audit report/log exported. No fix artifact was generated.' : '' : result.text || 'Action failed.');
+    notice('message', text, result.cancelled ? 'muted' : result.warning ? 'amber' : !result.ok ? 'red' : launch ? 'muted' : 'green', result.cancelled || result.ok && !result.warning);
   } catch (error) { message('Action failed: ' + error, true); }
   finally {
     busy = false; ready = false; updateControls(); ready = true;
@@ -327,6 +386,9 @@ async function bindModels() {
 }
 async function workspaceAction(method, args, button) {
   if (busy || !ready || get(button).disabled) return;
+  clearActionNotices();
+  const noticeId = method === 'save_model_preferences' ? 'configuration-status' : 'batch-status';
+  notice(noticeId);
   busy = true; updateControls();
   try {
     if (refreshing) await refreshing;
@@ -339,19 +401,31 @@ async function workspaceAction(method, args, button) {
         await bindModels();
       }
     }
-    message(result.cancelled ? 'Cancelled. Saved selections unchanged.' : result.error || (result.ok ? method === 'save_model_preferences' ? 'Model choices saved.' : result.message || 'Selection updated. No work launched.' : 'Action failed.'), !result.ok);
-  } catch (error) { message('Configuration action failed: ' + error, true); }
+    notice(noticeId, result.cancelled ? 'Cancelled. Saved selections unchanged.' : result.error || (result.ok ? method === 'save_model_preferences' ? 'Model choices saved.' : result.message || 'Selection updated.' : 'Action failed.'), result.cancelled ? 'muted' : !result.ok ? 'red' : 'green', result.cancelled || result.ok);
+  } catch (error) { notice(noticeId, 'Configuration action failed: ' + error, 'red'); }
   finally { busy = false; ready = false; updateControls(); ready = true; await refresh(false); }
 }
 get('choose-batch-parent').onclick = () => workspaceAction('choose_batch_parent', [], 'choose-batch-parent');
 get('create-batch').onclick = () => workspaceAction('create_batch', [get('batch-parent').value, get('batch-name').value], 'create-batch');
-get('batch-name').oninput = () => { selectedBatch = ''; };
+get('batch-name').oninput = () => { selectedBatch = ''; notice('batch-status'); refresh(false); };
 get('save-batch').onclick = () => workspaceAction('save_batch', [get('batch-parent').value, selectedBatch || get('batch-parent').value + '/' + get('batch-name').value], 'save-batch');
-get('audit-model').onchange = () => { modelEfforts('audit'); dirtyConfiguration(); };
-get('effort-audit').onchange = dirtyConfiguration;
+function modelChanged(role) {
+  const list = get(role === 'audit' ? 'audit-model' : 'model-' + role);
+  const selected = list.value;
+  if (selected) { list.replaceChildren(...Array.from(list.children).filter(option => option.value)); list.value = selected; }
+  modelEfforts(role, get('effort-' + role).value); dirtyConfiguration();
+}
+function effortChanged(role) {
+  const list = get('effort-' + role);
+  const selected = list.value;
+  if (selected) { list.replaceChildren(...Array.from(list.children).filter(option => option.value)); list.value = selected; }
+  dirtyConfiguration();
+}
+get('audit-model').onchange = () => modelChanged('audit');
+get('effort-audit').onchange = () => effortChanged('audit');
 ['a','b'].forEach(role => {
-  get('model-' + role).onchange = () => { modelEfforts(role); dirtyConfiguration(); };
-  get('effort-' + role).onchange = dirtyConfiguration;
+  get('model-' + role).onchange = () => modelChanged(role);
+  get('effort-' + role).onchange = () => effortChanged(role);
 });
 get('save-models').onclick = () => workspaceAction('save_model_preferences', [preferences()], 'save-models');
 let githubRefs = [], repositorySignature = null, publicationPreferenceRendered = false;
@@ -399,6 +473,7 @@ async function githubAction(method, args) {
     push_approved_commits:(...a) => window.pywebview.api.push_approved_commits(...a)
   };
   if (busy || !ready || latest?.controller?.active !== false || latest?.controller?.uncertain || !Object.hasOwn(actions, method)) return;
+  clearActionNotices(); notice('github-status');
   busy = true; updateControls();
   try {
     const result = await actions[method](...args);
@@ -407,12 +482,12 @@ async function githubAction(method, args) {
       get('github-discovered').replaceChildren();
       result.repositories.forEach(repo => { const option = el('option', repo); option.value = repo; get('github-discovered').append(option); });
     }
-    get('github-status').textContent = result.cancelled ? 'Cancelled. Checkout and saved selection unchanged.'
-      : result.error || result.message || (method === 'github_repositories' && result.available ? 'Authenticated with gh. Choose a repository.' : result.ok ? 'Selection updated.' : 'Action failed.');
+    notice('github-status', result.cancelled ? 'Cancelled. Checkout and saved selection unchanged.'
+      : result.error || result.message || (method === 'github_repositories' && result.available ? 'Authenticated with gh. Choose a repository.' : result.ok ? 'Selection updated.' : 'Action failed.'), result.cancelled ? 'muted' : !result.ok ? 'red' : result.available === false ? 'amber' : 'green', result.cancelled || result.ok && result.available !== false);
     if (method === 'save_publication_preference' && !result.ok) get('github-publish').checked = latest?.controller?.publication_preference === true;
   } catch (error) {
     if (method === 'save_publication_preference') get('github-publish').checked = latest?.controller?.publication_preference === true;
-    get('github-status').textContent = 'Repository operation failed. Check authentication/connectivity or use a local checkout: ' + error;
+    notice('github-status', 'Repository operation failed. Check authentication/connectivity or use a local checkout: ' + error, 'red');
   }
   finally { busy = false; await refresh(false); updateControls(); }
 }
@@ -458,7 +533,7 @@ window.addEventListener('pywebviewready', async () => {
 window.addEventListener('pagehide', () => { closed = true; });
 window.addEventListener('pageshow', () => { closed = false; refresh(false); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !closed) { updateElapsed(); refresh(false); } });
-setInterval(() => { if (!closed && !document.hidden) updateElapsed(); }, 1000);
+setInterval(() => { if (!closed && !document.hidden) { updateElapsed(); expireNotices(); } }, 1000);
 setInterval(() => refresh(false), 4000);
 </script></body></html>'''
 
@@ -578,6 +653,10 @@ class Bridge:
         self._cancel_automatic_start()
         with self._lock:
             return self._controller.configure_batch('save', parent=parent, selected=selected)
+
+    def batch_draft_status(self, parent, name):
+        with self._lock:
+            return self._controller.batch_draft_status(parent, name)
 
     def select_repo(self, path=None):
         return self._select("repo", path)
@@ -740,7 +819,7 @@ class Bridge:
                 eligible = status["start_ready"]
                 audit = status.get("audit", {})
                 status["audit_ready"] = eligible and audit.get("audit_ready") is True
-                status["start_ready"] = eligible and audit.get("start_approved") is True
+                status["start_ready"] = eligible and (audit.get("start_approved") is True or audit.get("correction_ready") is True)
                 if hasattr(self._controller, 'configuration_status'):
                     configuration = self._controller.configuration_status()
                     profile = self._controller.configuration
@@ -765,7 +844,7 @@ class Bridge:
                     if status["start_ready"] else audit.get("error") or "Start requires verified APPROVE evidence for the exact selected inputs.")
                 status["audit_reason"] = unavailable or audit.get("error") or (
                     "This exact plan and target already consumed their one-shot audit. Inspect the saved result; revise the plan before another audit."
-                    if not audit.get("audit_ready") else "Ready for one read-only audit. Configure an explicit model supporting High.")
+                    if not audit.get("audit_ready") else "Ready for audit with the saved model and supported reasoning.")
                 # The controller and CLI revalidate again on launch.
                 status["resume_ready"] = bool(
                     not errors and paths["repo"] and plan_sha and state
@@ -819,6 +898,11 @@ class Bridge:
                     raise ValueError("Attempts must be an integer between 1 and 10.")
                 if action == 'start':
                     self._configured(attempts=attempts)
+                    if self._controller.audit_status().get('correction_ready') is True:
+                        accepted = self._controller.accept_corrected_plan()
+                        if not accepted.get('ok'):
+                            raise ValueError(accepted.get('error') or 'No exact approved correction is available.')
+                        self._root = self._controller.logs
                 paths = self._controller.selected_paths()
                 if type(auto_push) is not bool:
                     raise ValueError("Auto-push must be explicitly selected.")
@@ -916,7 +1000,7 @@ class Bridge:
     def start(self, attempts=3, auto_push=False):
         return self._launch("start", attempts, auto_push)
 
-    def start_audit(self, model="", goal="", auto_push=False, *, correction=False):
+    def start_audit(self, model="", goal="", auto_push=False, *, correction=False, automatic_correction=False):
         # Install the new session ticket before waiting for the bridge lock so
         # Stop during that wait cannot be lost by replacing its cancelled event.
         with self._auto_spawn_lock:
@@ -941,6 +1025,9 @@ class Bridge:
                            "\nAfter verified approval and audit completion, Start will request native confirmation."
                            + ("\nAt most five rewrite attempts, each followed by independent audit. Only bounded JSON clarifications are permitted. Use Accept Corrected Plan then Start after approval." if correction else "\nLogs and the one-shot ledger stay outside the target.")
                            + "\nClosing the window leaves the runner alive. Failed or uncertain calls cannot be repeated.")
+                if correction and automatic_correction:
+                    message = message.replace('Use Accept Corrected Plan then Start after approval.',
+                        'The exact approved revision will be selected before native Start confirmation.')
                 if self._dialogs.confirm(message) is not True:
                     return {"ok": False, "cancelled": True, "error": "Audit launch cancelled."}
                 self._configured(audit_model=model, goal=goal)
@@ -956,7 +1043,7 @@ class Bridge:
                     self._root = self._controller.logs
                 self._automatic_start = None
                 self._automatic_notice = None
-                if (not correction and result.get('ok') is True and not result.get('reused')
+                if ((not correction or automatic_correction) and result.get('ok') is True and not result.get('reused')
                         and getattr(self._controller, 'process', None) is not None
                         and hasattr(self._controller, 'automatic_audit_context')):
                     try:
@@ -971,9 +1058,9 @@ class Bridge:
                         if (saved_intent['identity'] != context['identity']
                                 or saved_intent['configuration'] != context['configuration']):
                             raise ValueError('Audit inputs changed during launch.')
-                        self._automatic_start = dict(context=context, cancel=cancel, auto_push=auto_push is True,
+                        self._automatic_start = dict(context=context, cancel=cancel, auto_push=auto_push is True, correction=correction,
                             controller=self._controller, logs=self._controller.logs,
-                            process=self._controller.process, intent=saved_intent)
+                            process=self._controller.process, intent=saved_intent, intent_path=intent)
                     except Exception as exc:
                         self._automatic_notice = 'Automatic Start disabled: ' + str(exc)
                 return result
@@ -982,8 +1069,8 @@ class Bridge:
         finally:
             self._launch_lock.release()
 
-    def start_correcting_audit(self, model="", goal=""):
-        return self.start_audit(model, goal, correction=True)
+    def start_correcting_audit(self, model="", goal="", auto_push=False, automatic=False):
+        return self.start_audit(model, goal, auto_push, correction=True, automatic_correction=automatic is True)
 
     def accept_corrected_plan(self):
         self._cancel_automatic_start()
@@ -1002,6 +1089,8 @@ class Bridge:
                 if (ticket is not None and self._controller is ticket['controller']
                         and self._controller.logs == ticket['logs']):
                     self._automatic_start = None
+                    if ticket.get('correction'):
+                        return self._controller.stop_after_task(expected)
                     return {'ok': True, 'message': 'Automatic Start cancelled. The read-only audit finishes normally; no run will launch automatically.'}
                 return self._controller.stop_after_task(expected)
             except Exception as exc:
@@ -1034,7 +1123,7 @@ class Bridge:
             raise ValueError('Automatic Start cancelled. Use Start after reviewing the selected inputs.')
         if c.automatic_audit_context() != ticket['context']:
             raise ValueError('Audit inputs or saved configuration changed. Review before Start.')
-        intent = json.loads((ticket['logs'] / 'desktop-audit.json').read_text(encoding='utf-8'))
+        intent = json.loads(ticket.get('intent_path', ticket['logs'] / 'desktop-audit.json').read_text(encoding='utf-8'))
         if intent != ticket['intent']:
             raise ValueError('Audit launch record changed. Inspect saved logs before Start.')
         if ticket['cancel'].is_set():
@@ -1060,11 +1149,20 @@ class Bridge:
                 raise ValueError('Audit process did not complete successfully. Inspect audit logs.')
             if status.get('active') is not False:
                 raise ValueError('Another job is active. Review before Start.')
+            if ticket.get('correction'):
+                accepted = self._controller.accept_corrected_plan()
+                if not accepted.get('ok'):
+                    raise ValueError(accepted.get('error') or 'No exact approved correction is available.')
+                ticket['logs'] = self._controller.logs
+                ticket['context'] = self._controller.automatic_audit_context()
+                ticket['approved_directory'] = str(self._controller.logs)
+                self._root = self._controller.logs
+                self._check_automatic_start(ticket)
             approval = self._controller.audit_status()
             if (approval.get('status') != 'APPROVE' or approval.get('verified') is not True
                     or approval.get('start_approved') is not True
                     or approval.get('identity') != ticket['context']['identity']
-                    or approval.get('directory') != ticket['intent']['directory']):
+                    or approval.get('directory') != ticket.get('approved_directory', ticket['intent']['directory'])):
                 raise ValueError(approval.get('error') or 'Audit did not provide verified APPROVE evidence.')
             self._automatic_start = None
             if not self._launch_lock.acquire(blocking=False):

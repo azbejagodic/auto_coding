@@ -400,6 +400,130 @@ class PlanRepairTests(unittest.TestCase):
             self.assertFalse(controller.start(attempts=3)['ok'])
             self.assertEqual(spawn.call_count, 1)
 
+    def test_dashboard_correction_selects_exact_approval_and_confirms_start_once(self):
+        self.dashboard_correction()
+
+    def test_dashboard_correction_declined_start_never_repeats_confirmation(self):
+        self.dashboard_correction('decline')
+
+    def test_dashboard_correction_stop_revokes_revision_and_automatic_start(self):
+        self.dashboard_correction('stop')
+
+    def test_dashboard_correction_changed_settings_never_selects_or_launches(self):
+        self.dashboard_correction('tamper')
+
+    def test_reopened_approved_correction_continues_only_after_start_confirmation(self):
+        self.dashboard_correction('reopen')
+
+    def test_reopened_approved_correction_declined_start_does_not_launch(self):
+        self.dashboard_correction('reopen-decline')
+
+    def test_reopened_approved_correction_changed_settings_blocks_start(self):
+        self.dashboard_correction('reopen-tamper')
+
+    def test_controller_restart_recovers_approved_correction_without_automatic_ticket(self):
+        self.dashboard_correction('reopen', restart=True)
+
+    def dashboard_correction(self, mode='approve', *, restart=False):
+        self.setup_session()
+        from auto_coding.desktop_app import Bridge
+        from auto_coding.desktop_control import DesktopController
+        from auto_coding import desktop_control
+        from test_dashboard_configuration import catalog_fixture
+        from unittest.mock import Mock
+        controller = DesktopController(self.root / 'app' / 'runs')
+        controller.repo = self.repo
+        models = catalog_fixture() + [dict(model='fake-audit-model', displayName='Auditor', efforts=['medium', 'high'], default='high')]
+        checks = dict(branch='feature/audit', clean=True, errors=[], start_error=None, resume_error=None)
+        self.enterContext(patch.object(controller, 'preflight', return_value=checks))
+        self.enterContext(patch.object(desktop_control, 'load_catalog', return_value=models))
+        self.assertTrue(controller.configure_batch('save', parent=self.batch.parent, selected=self.batch)['ok'])
+        self.assertTrue(controller.select_plan(self.plan)['ok'])
+        self.plan = controller.plan
+        profile = dict(model_audit='fake-audit-model', effort_audit='medium', model_a='fixture-a', effort_a='medium',
+                       model_b='fixture-b', effort_b='high', attempts=3, goal='')
+        self.assertTrue(controller.apply_configuration(profile)['ok'])
+        dialogs = Mock()
+        dialogs.confirm.return_value = True
+        if mode == 'decline':
+            dialogs.confirm.side_effect = [True, False]
+        bridge = Bridge(controller=controller, dialogs=dialogs)
+        process = Mock(pid=12345, poll=Mock(return_value=None))
+        with patch.object(desktop_control, 'check_audit_model'), patch.object(desktop_control, 'Popen', return_value=process) as spawn:
+            result = bridge.start_correcting_audit('fake-audit-model', '', False, True)
+            self.assertTrue(result['ok'], result)
+            self.assertIsNotNone(bridge._automatic_start)
+            argv = spawn.call_args.args[0]
+            self.assertEqual(argv[argv.index('--audit-effort') + 1], 'medium')
+            child_environment = spawn.call_args.kwargs['env']
+        self.session = controller.logs / 'correction'
+        with patch.dict(os.environ, child_environment), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(engine.audit_correct(self.plan, self.repo, self.session, batch=self.batch,
+                model='fake-audit-model', effort='medium', execute=self.execute_loop,
+                authorization=controller.logs / 'desktop-audit.json'), 0)
+        if mode == 'stop':
+            result = bridge.stop_after_task(controller.poll()['stop_identity'])
+            self.assertTrue(result['ok'], result)
+        elif mode == 'tamper':
+            controller.settings_path.write_text('{}')
+        process.poll.return_value = 0
+        if mode.startswith('reopen'):
+            # Finish durable process tracking but lose the session-only ticket.
+            controller.poll()
+            if restart:
+                logs = controller.logs
+                controller = DesktopController(self.root / 'app' / 'runs')
+                self.enterContext(patch.object(controller, 'preflight', return_value=checks))
+                self.assertTrue(controller.reopen(logs)['ok'])
+                self.assertTrue(controller.refresh_models()['ok'])
+            bridge = Bridge(controller=controller, dialogs=dialogs)
+            self.assertIsNone(bridge._automatic_start)
+            before_plan, before_logs = controller.plan, controller.logs
+            snapshot = bridge.snapshot()['controller']
+            self.assertEqual(snapshot['audit']['status'], 'APPROVE', snapshot)
+            self.assertTrue(snapshot['audit']['verified'], snapshot)
+            self.assertTrue(snapshot['audit']['correction_ready'], snapshot)
+            self.assertTrue(snapshot['start_ready'], snapshot)
+            self.assertEqual((controller.plan, controller.logs), (before_plan, before_logs), 'Polling is read-only')
+            if mode == 'reopen-tamper':
+                controller.settings_path.write_text('{}')
+                self.assertFalse(bridge.snapshot()['controller']['start_ready'])
+            dialogs.confirm.return_value = mode != 'reopen-decline'
+            with patch.object(desktop_control, 'Popen', return_value=Mock(pid=54321, poll=Mock(return_value=None))) as spawn:
+                result = bridge.start(3)
+                self.assertEqual(result['ok'], mode == 'reopen', result)
+                self.assertEqual(spawn.call_count, int(mode == 'reopen'))
+                self.assertEqual(dialogs.confirm.call_count, 1 if mode == 'reopen-tamper' else 2)
+                if mode != 'reopen-tamper':
+                    self.assertEqual(controller.plan, Path(self.state()['approved_plan']))
+            return
+        running = Mock(pid=54321, poll=Mock(return_value=None))
+        with patch.object(desktop_control, 'Popen', return_value=running) as spawn:
+            bridge.snapshot()
+            if mode != 'approve':
+                self.assertEqual(spawn.call_count, 0)
+                if mode == 'stop':
+                    self.assertFalse(controller.accept_corrected_plan()['ok'])
+                elif mode == 'tamper':
+                    self.assertEqual(controller.plan, self.plan)
+                    self.assertIn('changed', bridge._automatic_notice.lower())
+                else:
+                    self.assertIn('cancelled', bridge._automatic_notice.lower())
+                confirmations = dialogs.confirm.call_count
+                bridge.snapshot()
+                self.assertEqual(dialogs.confirm.call_count, confirmations)
+                self.assertEqual(spawn.call_count, 0)
+                self.assertIsNone(bridge._automatic_start)
+                return
+            self.assertIsNone(bridge._automatic_notice, bridge._automatic_notice)
+            self.assertEqual(controller.plan, Path(self.state()['approved_plan']))
+            self.assertEqual(spawn.call_count, 1)
+            self.assertIn(str(controller.plan), spawn.call_args.args[0])
+            self.assertEqual(dialogs.confirm.call_count, 2)
+            bridge.snapshot()
+            self.assertEqual(spawn.call_count, 1)
+            self.assertIsNone(bridge._automatic_start)
+
     def test_desktop_stop_binds_exact_correction_and_is_durable(self):
         self.setup_session()
         from auto_coding.desktop_control import DesktopController

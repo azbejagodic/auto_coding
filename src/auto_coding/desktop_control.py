@@ -74,6 +74,17 @@ class DesktopController:
     def batch_status(self):
         return self.batch.status((self.repo,) if self.repo else ())
 
+    def batch_draft_status(self, parent, name):
+        from auto_coding.batch_storage import validate_name, destination
+        try:
+            validate_name(name)
+            forbidden = (self.repo,) if self.repo else ()
+            path = destination(Path(parent) / name, forbidden)
+            validate_batch(path, forbidden)
+            return {'ready': True, 'path': str(path)}
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return {'ready': False, 'error': str(exc) + ' Choose or create a valid batch, then Save.'}
+
     def configure_batch(self, action, parent=None, name=None, selected=None):
         try:
             status = self.job_status()
@@ -667,27 +678,7 @@ class DesktopController:
 
     def _accept_corrected_plan(self):
         try:
-            status = self.poll()
-            if status['active'] is not False or status['uncertain']:
-                raise ValueError('Correction process is active or uncertain')
-            intent = plan_audit.read_json(self.logs / 'desktop-audit.json')
-            if intent.get('correction') is not True or intent['model_profile'] != self.configuration:
-                raise ValueError('Correction configuration changed')
-            if read_settings(self.settings_path) != intent['saved_settings']:
-                raise ValueError('Saved correction configuration changed')
-            session = plan_audit.read_json(self.logs / 'correction' / 'session.json', limit=512 * 1024)
-            if (self.logs / 'correction-stop.json').exists() or (self.logs / 'correction' / 'STOP').exists():
-                raise ValueError('Correction Stop revoked approval')
-            if session['status'] != 'approved':
-                raise ValueError('Correction has no approved revision')
-            plan = safe_path(session['approved_plan'])
-            directory = safe_path(session['approved_audit'])
-            if (plan.parent != self.batch.selected / '01_Plans' or directory.parent != self.logs / 'correction'
-                    or plan != Path(session['revisions'][-1]['path'])):
-                raise ValueError('Approved revision destination changed')
-            tasks, fingerprint = load_tasks(plan)
-            plan_audit.authorize(simple_run, directory, self.repo, fingerprint, tasks,
-                session['identity']['verification_policy'], controller_tests=False)
+            plan, directory, _ = self._validated_corrected_plan()
             # Preserve the frozen profile while rebinding only the exact approved plan.
             self.plan = plan
             identity = self.configuration_identity()
@@ -698,6 +689,33 @@ class DesktopController:
             return {'ok': True, 'plan': str(plan), 'audit': self.audit_status()}
         except (OSError, ValueError, KeyError, TypeError, PilotError) as exc:
             return self._fail(str(exc))
+
+    def _validated_corrected_plan(self):
+        """Read-only recovery validation, shared by presentation and acceptance."""
+        status = self.poll()
+        if status['active'] is not False or status['uncertain']:
+            raise ValueError('Correction process is active or uncertain')
+        intent = plan_audit.read_json(self.logs / 'desktop-audit.json')
+        if intent.get('correction') is not True or intent['model_profile'] != self.configuration:
+            raise ValueError('Correction configuration changed')
+        if read_settings(self.settings_path) != intent['saved_settings']:
+            raise ValueError('Saved correction configuration changed')
+        session = plan_audit.read_json(self.logs / 'correction' / 'session.json', limit=512 * 1024)
+        if (self.logs / 'correction-stop.json').exists() or (self.logs / 'correction' / 'STOP').exists():
+            raise ValueError('Correction Stop revoked approval')
+        if session['status'] != 'approved':
+            raise ValueError('Correction has no approved revision')
+        plan = safe_path(session['approved_plan'])
+        directory = safe_path(session['approved_audit'])
+        if (plan.parent != self.batch.selected / '01_Plans' or directory.parent != self.logs / 'correction'
+                or plan != Path(session['revisions'][-1]['path'])):
+            raise ValueError('Approved revision destination changed')
+        tasks, fingerprint = load_tasks(plan)
+        plan_audit.authorize(simple_run, directory, self.repo, fingerprint, tasks,
+            session['identity']['verification_policy'], controller_tests=False)
+        evidence, _ = plan_audit.load_evidence(simple_run, directory, self.repo, fingerprint,
+            [task['id'] for task in tasks])
+        return plan, directory, evidence
 
     def automatic_audit_context(self):
         """Snapshot saved inputs for a session-only automatic Start ticket.
@@ -767,6 +785,11 @@ class DesktopController:
                 if saved.get('correction') is True:
                     session_path = self.logs / 'correction' / 'session.json'
                     session = plan_audit.read_json(session_path, limit=512 * 1024) if session_path.exists() else {'status': 'reserved'}
+                    if session['status'] == 'approved':
+                        _, directory, evidence = self._validated_corrected_plan()
+                        return dict(result, status='APPROVE', verified=True, correction_ready=True,
+                                    correction=session, directory=str(directory),
+                                    identity=evidence['identity'], configuration=evidence['configuration'])
                     return dict(result, status='Correction ' + session['status'], correction=session,
                                 audit_ready=False, directory=saved['directory'])
                 directory = Path(saved["directory"]).resolve()

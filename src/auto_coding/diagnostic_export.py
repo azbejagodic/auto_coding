@@ -36,6 +36,8 @@ STANDARD = frozenset(('state.json', 'run-manifest.json', 'events.jsonl', 'metric
 ATTEMPT = re.compile(r'(?:[A-Za-z0-9_-]+-\d{2,}-(?:a-answer\.txt|b(?:-[A-Za-z0-9_-]+)?-verdict\.json|'
     r'test-\d+(?:-[A-Za-z0-9_-]+)?\.txt|diff\.txt)|test-environment-[A-Za-z0-9_-]+\.json|'
     r'final-verification-\d+-(?:selection\.json|test-\d+\.txt))')
+REPAIR = re.compile(r'(?:sandbox-correction-0[1-5]-(?:reservation|state|checkpoint)\.json|'
+                    r'sandbox-verification-[0-9a-f]{40,64}-attempt-[12]\.json)')
 SANDBOX = re.compile(r'windows-sandbox-[0-9a-f]{32}')
 RECEIPTS = frozenset(('summary.json', 'integrity-verification.json', 'start.output.txt',
     'exec-baseline.output.txt', 'stop.output.txt', 'after.output.txt',
@@ -122,6 +124,8 @@ def _parse(text):
 
 
 def _permitted(name):
+    if name.startswith('authorized-audit/'):
+        name = name.removeprefix('authorized-audit/')
     parts = name.split('/')
     if len(parts) > 3 or any(not p or is_sensitive_path(p) or
             (RESTRICTED.search(p) and not re.fullmatch(r'test-environment-[A-Za-z0-9_-]+\.json', p)) for p in parts):
@@ -143,7 +147,7 @@ def _permitted(name):
         return parts[1] in STANDARD
     if len(parts) == 1:
         # Raw A/B event streams can contain private developer/system prompts.
-        return name in STANDARD or bool(ATTEMPT.fullmatch(name))
+        return name in STANDARD or bool(ATTEMPT.fullmatch(name)) or bool(REPAIR.fullmatch(name))
     if SANDBOX.fullmatch(parts[0]):
         return (len(parts) == 2 and parts[1] in RECEIPTS or
                 len(parts) == 3 and parts[1] == 'results' and bool(RESULT.fullmatch(parts[2])))
@@ -178,6 +182,7 @@ def export_diagnostics(root, kind, *, forbidden=(), active=False):
     total = 0
     output_bytes = 0
     values = {}
+    audit_bindings = {}
     partial = bool(active)
     references = set()
     directories = []
@@ -295,12 +300,14 @@ def export_diagnostics(root, kind, *, forbidden=(), active=False):
                         record(name, 'excluded', 'Malformed structured evidence or depth/memory complexity limit exceeded.')
                         return
                     if isinstance(value, dict) and path.name in STANDARD:
+                        if name in ('state.json', 'run-manifest.json'):
+                            audit_bindings[name] = value.get('plan_audit')
                         if path.name in ('state.json', 'run-manifest.json'):
                             state_references(value)
                         identity = value.get('identity', value)
                         # Retain only discovery metadata, never whole parsed records.
                         values[name] = dict(run_id=value.get('run_id'),
-                            plan_sha256=identity.get('plan_sha256') if isinstance(identity, dict) and not name.startswith('correction/') else None)
+                            plan_sha256=identity.get('plan_sha256') if isinstance(identity, dict) and not name.startswith(('correction/', 'authorized-audit/')) else None)
                         if name == 'state.json':
                             partial |= value.get('status') not in ('stopped', 'completed', 'failed')
                             verification = value.get('final_verification_result')
@@ -339,7 +346,7 @@ def export_diagnostics(root, kind, *, forbidden=(), active=False):
                             if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
                                 raise ValueError('Linked/reparse evidence rejected.')
                             if (level == 0 and (SANDBOX.fullmatch(entry.name) or entry.name in {'audit', 'correction'}) or
-                                    level == 1 and prefix == 'correction/' and re.fullmatch(r'call-\d{3}', entry.name) or
+                                    level == 1 and prefix in ('correction/', 'authorized-audit/correction/') and re.fullmatch(r'call-\d{3}', entry.name) or
                                     level == 1 and entry.name == 'results' and SANDBOX.fullmatch(prefix.rstrip('/'))):
                                 record(name, 'excluded', 'Container: only allowlisted diagnostic receipts included.')
                                 discover(Path(entry.path), name + '/', level + 1)
@@ -349,6 +356,25 @@ def export_diagnostics(root, kind, *, forbidden=(), active=False):
                                 record(name, 'excluded', 'Not permitted diagnostic evidence; contents not read.')
 
                 discover(root)
+                # Copy the correction chain referenced by both run records only
+                # from this same originating batch. Never follow arbitrary run
+                # links or traverse a different batch/checkout.
+                binding = audit_bindings.get('state.json')
+                if kind == 'run' and binding is not None:
+                    if not isinstance(binding, dict) or binding != audit_bindings.get('run-manifest.json'):
+                        record('authorized-audit', 'excluded', 'Run audit bindings disagree or are malformed.')
+                    else:
+                        try:
+                            audit = safe_path(binding['directory'])
+                            top = (audit.parent.parent if audit.parent.name == 'correction' and re.fullmatch(r'call-\d{3}', audit.name)
+                                   else audit.parent if audit.name == 'audit' else audit)
+                            if top.parent != batch / '02_Audit' or originating_batch(audit, forbidden) != batch:
+                                raise ValueError('Audit is outside the originating batch.')
+                        except (OSError, ValueError, KeyError, TypeError):
+                            record('authorized-audit', 'excluded', 'Audit chain is unavailable or outside the originating batch.')
+                        else:
+                            record('authorized-audit', 'excluded', 'Container: diagnostic copies of the bound audit chain, never approval authority.')
+                            discover(top, 'authorized-audit/')
                 for name in sorted(references):
                     check()
                     if name in records and records[name]['status'] != 'excluded':

@@ -54,6 +54,57 @@ class DiagnosticExportTests(unittest.TestCase):
     def no_publication(self):
         self.assertEqual(list((self.batch / '04_Exports').iterdir()), [])
 
+    def test_full_correction_retest_and_publication_export_chain(self):
+        chain = [
+            ('correction/session.json', {'status': 'approved', 'rewrites': 1}),
+            ('correction/revision-001.json', {'parent_sha256': 'a' * 64}),
+            ('correction/call-001/audit-report.json', {'decision': 'APPROVE'}),
+            ('sandbox-correction-01-reservation.json', {'number': 1, 'task': {'prompt': 'PRIVATE_PROMPT'}}),
+            ('sandbox-correction-01-state.json', {'status': 'stopped'}),
+            ('sandbox-correction-01-checkpoint.json', {'commit': 'b' * 40}),
+            ('sandbox-verification-' + 'b' * 40 + '-attempt-1.json', {'attempt': 1}),
+            ('final-verification-0002-test-1.txt', 'Retest passed'),
+        ]
+        for name, value in chain:
+            self.write(name, value)
+        self.write('state.json', {'run_id': 'example', 'status': 'stopped', 'publication': {
+            'outcome': 'pending', 'commit': 'b' * 40, 'error_code': 'offline'}})
+        self.write('publication-authorization.json', {'authorization': 'PRIVATE_AUTH'})
+        manifest, records, bodies = self.unpack(export.export_diagnostics(self.logs, 'run'))
+        self.assertEqual(manifest['batch_id'], json.loads((self.batch / 'batch.json').read_text())['id'])
+        for name, _ in chain:
+            self.assertEqual(records[name]['status'], 'included', name)
+        self.assertEqual(records['publication-authorization.json']['status'], 'excluded')
+        self.assertNotIn(b'PRIVATE_PROMPT', b''.join(bodies.values()))
+        self.assertNotIn(b'PRIVATE_AUTH', b''.join(bodies.values()))
+        self.assertEqual(json.loads(bodies['evidence/state.json'])['publication']['error_code'], 'offline')
+        self.assertEqual(json.loads((self.logs / chain[3][0]).read_text())['task']['prompt'], 'PRIVATE_PROMPT')
+
+    def test_run_zip_includes_bound_correction_from_its_original_batch_only(self):
+        audit = self.batch / '02_Audit' / 'Audit_original'
+        call = audit / 'correction' / 'call-002'
+        call.mkdir(parents=True)
+        self.write('desktop-audit.json', {'identity': {'plan_sha256': 'a' * 64}}, audit)
+        self.write('correction/session.json', {'status': 'approved'}, audit)
+        self.write('correction/revision-001.json', {'sha256': 'b' * 64}, audit)
+        self.write('audit-report.json', {'decision': 'APPROVE'}, call)
+        binding = {'directory': str(call), 'evidence_sha256': 'c' * 64}
+        for name in ('state.json', 'run-manifest.json'):
+            self.write(name, {'run_id': 'example', 'status': 'stopped', 'plan_audit': binding})
+        _, records, bodies = self.unpack(export.export_diagnostics(self.logs, 'run'))
+        self.assertEqual(records['authorized-audit/correction/session.json']['status'], 'included')
+        self.assertEqual(records['authorized-audit/correction/call-002/audit-report.json']['status'], 'included')
+        self.assertIn('evidence/authorized-audit/correction/revision-001.json', bodies)
+        other = create_batch(self.root / 'batches', 'Other')
+        foreign = other / '02_Audit' / 'Audit_foreign' / 'audit'
+        foreign.mkdir(parents=True)
+        self.write('audit-report.json', {'message': 'FOREIGN_EVIDENCE'}, foreign)
+        for name in ('state.json', 'run-manifest.json'):
+            self.write(name, {'run_id': 'example', 'status': 'stopped', 'plan_audit': {'directory': str(foreign)}})
+        _, records, bodies = self.unpack(export.export_diagnostics(self.logs, 'run'))
+        self.assertEqual(records['authorized-audit']['status'], 'excluded')
+        self.assertNotIn(b'FOREIGN_EVIDENCE', b''.join(bodies.values()))
+
     def test_complete_stopped_failed_active_and_historical_snapshots(self):
         for status, active in [('completed', False), ('stopped', False), ('failed', False), ('running', True)]:
             with self.subTest(status=status):

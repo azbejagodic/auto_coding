@@ -77,18 +77,54 @@ class DesktopReaderTests(unittest.TestCase):
             state["final_verification_result"] = {"status": "passed", "tests": [
                 {"exit_code": 0, "timed_out": False, "cleanup_confirmed": True, "output": "final-test.txt"}]}
             self.assertFalse(snapshot()["completion_confirmed"], "Missing test evidence")
+            self.assertFalse(snapshot()['verification_confirmed'])
             (root / "final-test.txt").write_text("Ran 1 test\nOK\n")
             event = {"actor": "controller", "event": "run_completed", "outcome": "success",
                      "timestamp_utc": "2026-10-25T11:01:01Z"}
             (root / "events.jsonl").write_text(json.dumps(event) + "\n")
             summary = snapshot()
             self.assertTrue(summary["completion_confirmed"])
+            self.assertTrue(summary['verification_confirmed'])
             self.assertEqual(summary["current"], 2)
             self.assertEqual(summary["duration_seconds"], 3661)
             self.assertEqual(read_run(root)["summary"], summary, "Reopening uses persisted clock evidence")
             with (root / "events.jsonl").open("a") as stream:
                 stream.write('{"event":')
             self.assertFalse(snapshot()["completion_confirmed"], "A torn event cannot establish completion")
+
+    def test_repair_review_retest_publication_clock_and_original_task_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'run-manifest.json').write_text(json.dumps({
+                'run_id': 'original', 'task_ids': ['one'], 'start_time_utc': '2026-10-25T10:00:00Z'}))
+            (root / 'state.json').write_text(json.dumps({
+                'run_id': 'original', 'status': 'stopped', 'completed': ['one'], 'current_task': 'one'}))
+            events = []
+            def add(actor, event, expected, **fields):
+                events.append(dict(actor=actor, event=event, run_id='original', **fields))
+                (root / 'events.jsonl').write_text('\n'.join(json.dumps(e) for e in events))
+                data = read_run(root)
+                self.assertEqual(data['summary']['stage'], expected)
+                self.assertEqual(data['summary']['current'], 1)
+                self.assertEqual(data['task_count'], 1)
+                self.assertFalse(data['summary']['completion_confirmed'])
+                self.assertEqual(read_run(root)['summary'], data['summary'])
+                return data['summary']
+            add('controller', 'run_started', None)
+            add('controller', 'final_verification_started', 'Sandbox Testing')
+            for number in (1, 2, 3, 4, 5):
+                add('controller', 'sandbox_correction_reserved', f'Sandbox Fix {number}/5', metadata={'round': number})
+                add('Codex B', 'review_started', 'Reviewing Fix')
+                add('Codex A', 'process_started', f'Sandbox Fix {number}/5')
+                add('controller', 'sandbox_correction_checkpoint', 'Sandbox Retesting')
+                add('controller', 'final_verification_started', 'Sandbox Retesting')
+            add('Git', 'push_started', 'Publishing')
+            summary = add('Git', 'push_finished', 'Publishing', outcome='failed', timestamp_utc='2026-10-25T12:00:00Z')
+            self.assertEqual(summary['duration_seconds'], 7200)
+            self.assertIsNone(add('controller', 'resume_started', None)['duration_seconds'])
+            add('Git', 'push_started', 'Publishing')
+            summary = add('Git', 'push_finished', 'Publishing', outcome='success', timestamp_utc='2026-10-25T13:00:00Z')
+            self.assertEqual(summary['duration_seconds'], 10800)
 
     def test_missing_malformed_legacy_clocks_and_task_ids(self):
         with tempfile.TemporaryDirectory() as td:

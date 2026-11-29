@@ -39,17 +39,20 @@ let launchResult = {ok:false, cancelled:true};
 let failStatus = false;
 let snapshotReads = 0;
 let pendingSnapshot = null;
+const batches = new Set(['C:/batches/Existing batch']);
 const api = {
   discover_models: async () => { calls.push(['discover_models']); return {ok:true, pending:true}; },
   save_model_preferences: async preferences => { calls.push(['save_model_preferences', preferences]); data.controller.model_preferences = preferences; return {ok:true}; },
   choose_batch_parent: async () => ({ok:true, path:'C:/batches'}),
-  create_batch: async (parent, name) => { calls.push(['create_batch', parent, name]); return {ok:true, path:parent + '/' + name}; },
+  create_batch: async (parent, name) => { calls.push(['create_batch', parent, name]); batches.add(parent + '/' + name); return {ok:true, path:parent + '/' + name, message:'Batch created. Save to use it.'}; },
+  batch_draft_status: async (parent, name) => batches.has(parent + '/' + name) ? {ready:true} : {ready:false,error:'Choose or create a valid batch, then Save.'},
   save_batch: async (parent, selected) => { calls.push(['save_batch', parent, selected]); data.controller.batch = {parent, selected, ready:true}; return {ok:true}; },
   apply_configuration: async profile => { calls.push(['apply_configuration', profile]); data.controller.configuration_ready = true; data.controller.configuration = profile; data.controller.model_preferences = {model_audit:profile.model_audit, effort_audit:profile.effort_audit, model_a:profile.model_a, effort_a:profile.effort_a, model_b:profile.model_b, effort_b:profile.effort_b}; return {ok:true}; },
   snapshot: async () => { snapshotReads++; if (pendingSnapshot) await pendingSnapshot; if (failStatus) throw Error('status unavailable'); return structuredClone(data); },
   select_plan: async (...args) => { calls.push(['select_plan', ...args]); data.controller.plan = 'C:\\plans\\task.json'; data.controller.repo = 'C:/project'; data.controller.start_ready = true; return {ok:true}; },
   start: async (...args) => { calls.push(['start', ...args]); if (launchResult.ok) { data.controller.active = true; data.controller.logs = data.root = 'C:\\runs\\one'; data.exists = true; data.empty = false; } return launchResult; },
   start_audit: async (...args) => { calls.push(['start_audit', ...args]); return launchResult; },
+  start_correcting_audit: async (...args) => api.start_audit(...args),
   stop_after_task: async (...args) => { calls.push(['stop_after_task', ...args]); data.controller.stop_requested = true; return {ok:true}; },
   resume: async (...args) => { calls.push(['resume', ...args]); data.controller.active = true; data.controller.resume_ready = false; return {ok:true}; },
 };
@@ -67,6 +70,129 @@ const flush = async () => { await new Promise(resolve => setImmediate(resolve));
 const click = async id => { await get(id).onclick(); await flush(); };
 (async () => {
   const scenario = process.argv[4];
+  if (scenario?.startsWith('desktop-')) {
+    data.controller.models = structuredClone(discoveredModels);
+    const preferences = {model_audit:'explicit-auditor',effort_audit:'low',model_a:'real-fast',effort_a:'medium',model_b:'real-reviewer',effort_b:'xhigh'};
+    data.controller.model_preferences = preferences;
+    data.controller.batch = {parent:'C:/batches',selected:null,ready:false,error:'Choose or create a batch, then Save.'};
+    await listeners.pywebviewready(); await flush();
+    if (scenario === 'desktop-model-labels') {
+      for (const id of ['audit-model','model-a','model-b']) {
+        assert.deepEqual(get(id).children.map(x => x.textContent), ['Auditor','Fast','Reviewer']);
+        assert.deepEqual(get(id).children.map(x => x.value), discoveredModels.map(x => x.model));
+      }
+    } else if (scenario === 'desktop-reasoning-reopen') {
+      assert(!get('effort-audit').disabled); assert.equal(get('effort-audit').value, 'low');
+      get('effort-audit').value = 'high'; get('effort-audit').onchange();
+      get('effort-audit').value = 'low'; get('effort-audit').onchange();
+      await click('save-models'); assert.equal(data.controller.model_preferences.effort_audit, 'low');
+      vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), newContext());
+      await listeners.pywebviewready(); await flush();
+      assert.equal(get('effort-audit').value, 'low');
+      assert.equal(get('model-a').value, 'real-fast');
+    } else if (scenario === 'desktop-incompatible-effort') {
+      get('audit-model').value = 'real-fast'; get('audit-model').onchange();
+      assert.equal(get('effort-audit').value, ''); assert(get('save-models').disabled);
+      assert(get('effort-audit').children.find(x => x.value === '').disabled);
+      get('effort-audit').value = 'medium'; get('effort-audit').onchange();
+      await click('save-models'); assert.equal(data.controller.model_preferences.model_audit, 'real-fast');
+      assert.equal(data.controller.model_preferences.effort_audit, 'medium');
+      data.controller.models[1].efforts = ['future_effort']; data.controller.models[1].default = 'future_effort';
+      await poll(); assert.equal(get('effort-audit').value, '');
+      get('effort-audit').value = 'future_effort'; get('effort-audit').onchange();
+      get('effort-a').value = 'future_effort'; get('effort-a').onchange();
+      await click('save-models'); assert.equal(data.controller.model_preferences.effort_audit, 'future_effort');
+    } else if (scenario === 'desktop-missing-models') {
+      data.controller.models = discoveredModels.slice(1); await poll();
+      assert.equal(get('audit-model').value, ''); assert(get('effort-audit').disabled);
+      assert(get('audit-model').children[0].disabled); assert(get('save-models').disabled);
+      data.controller.models = []; data.controller.catalog_error = 'Discovery failed'; await poll();
+      assert.equal(get('audit-model').children.length, 1); assert(get('save-models').disabled);
+      assert.match(get('catalog-status').textContent, /Discovery failed/);
+      assert.equal(get('configuration-readiness').textContent, '', 'Discovery has one owning warning');
+      assert.equal(get('model-preferences-status').textContent, '');
+      assert.equal(data.controller.model_preferences.model_audit, 'explicit-auditor');
+    } else if (scenario === 'desktop-duplicate-safe-text') {
+      data.controller.models[0].displayName = data.controller.models[1].displayName = '<img onerror=bad()>';
+      await poll(); assert.match(get('configuration-readiness').textContent, /ambiguous/);
+      assert.equal(get('audit-model').children[0].textContent, '<img onerror=bad()>');
+      assert.notEqual(get('audit-model').children[0].value, get('audit-model').children[1].value);
+      assert.equal(get('audit-model').children[0].title, 'explicit-auditor');
+      assert.equal(get('audit-model').children[0]['aria-label'], '<img onerror=bad()>; model ID explicit-auditor');
+    } else if (scenario === 'desktop-batch-lifecycle') {
+      assert.match(get('batch-status').textContent, /Choose or create/);
+      assert(!get('configuration-readiness').textContent.includes('batch'));
+      get('batch-name').value = 'New'; get('batch-name').oninput(); await flush();
+      await click('create-batch'); assert.equal(data.controller.batch.selected, null);
+      assert.match(get('batch-status').textContent, /Save to use/);
+      await poll(); await click('nav-dashboard'); await click('nav-configuration');
+      assert.match(get('batch-status').textContent, /Save to use/);
+      assert.equal(get('configuration-status').textContent, ''); assert.equal(get('message').textContent, '');
+      await click('save-batch'); assert.equal(data.controller.batch.selected, 'C:/batches/New');
+      await poll(); assert(!get('batch-status').textContent.includes('Save to use'));
+      now += 6000; tick(); await poll(); assert.equal(get('batch-status').textContent, '');
+      vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), newContext());
+      await listeners.pywebviewready(); await flush();
+      assert.equal(get('batch-name').value, 'New'); assert.equal(get('batch-status').textContent, '');
+    } else if (scenario === 'desktop-batch-errors') {
+      get('batch-name').value = '../invalid'; get('batch-name').oninput(); await flush();
+      assert.match(get('batch-status').textContent, /valid batch/);
+      api.create_batch = async () => ({ok:false,error:'Create denied'});
+      await click('create-batch'); await poll(); assert.equal(get('batch-status').textContent, 'Create denied');
+      get('batch-name').value = 'Existing batch'; get('batch-name').oninput(); await flush();
+      api.save_batch = async () => ({ok:false,error:'Save denied'});
+      await click('save-batch'); await poll(); assert.equal(get('batch-status').textContent, 'Save denied');
+      await click('save-models'); assert.equal(get('batch-status').textContent, 'Save denied');
+      assert.equal(data.controller.model_preferences.effort_audit, 'low');
+      batches.delete('C:/batches/Existing batch'); get('batch-name').oninput(); await flush(); await poll();
+      assert.match(get('batch-status').textContent, /valid batch/);
+      assert(!get('model-preferences-status').textContent.includes('batch'));
+    } else if (scenario === 'desktop-warning-lifetime') {
+      data.controller.preflight.errors = ['Security blocker <script>']; data.controller.repo = 'C:/repo';
+      await poll(); const blocker = get('progress-error').textContent;
+      now += 60000; tick(); await poll(); await click('nav-configuration'); await click('nav-dashboard');
+      assert.equal(get('progress-error').textContent, blocker);
+      assert.equal(blocker.split('Security blocker').length - 1, 1);
+      await click('save-models'); assert.equal(get('configuration-status').className, 'notice green');
+      now += 6000; tick(); assert.equal(get('configuration-status').textContent, '');
+      assert.equal(get('progress-error').textContent, blocker);
+      data.controller.preflight.errors = []; await poll(); assert(!get('progress-error').textContent.includes('Security blocker'));
+      failStatus = true; await poll(); assert.match(get('message').textContent, /Could not load status/);
+      failStatus = false; await poll(); assert.equal(get('message').textContent, '');
+      data.controller.batch = {parent:'C:/batches',selected:'C:/batches/Saved',ready:true};
+      get('batch-name').value = 'Saved'; await poll();
+      api.choose_batch_parent = async () => ({ok:false,cancelled:true});
+      await click('choose-batch-parent');
+      assert.equal(get('batch-status').className, 'notice muted');
+      now += 6000; tick(); assert.equal(get('batch-status').textContent, '');
+    } else if (scenario === 'desktop-stages-counters') {
+      for (const [status, rewrites, expected] of [['reserved',0,'Auditing'],['audit_invoking',0,'Auditing'],['rewrite_invoking',1,'Correcting 1/5'],['audit_invoking',1,'Re-auditing'],['rewrite_invoking',5,'Correcting 5/5'],['exhausted',5,'Blocked'],['stopped',2,'Stopped']]) {
+        data.controller.audit = {correction:{status,rewrites}}; await poll(); assert.equal(get('audit-result').textContent, expected);
+      }
+      data.controller.audit = {status:'APPROVE',verified:true,correction_ready:true,correction:{status:'approved',rewrites:1}};
+      data.controller.plan = 'C:/batches/Saved/01_Plans/Plan_revision.json';
+      data.controller.configuration_ready = true;
+      data.controller.start_ready = true;
+      await poll(); assert.equal(get('audit-result').textContent, '\u2713 Approved');
+      assert.equal(get('audit-result').className, 'pill green');
+      assert.equal(get('audit-error').textContent, '');
+      assert(!get('start').disabled, 'Durably validated correction can continue through Start');
+      await click('start'); assert.deepEqual(calls.at(-1), ['start', 3, false]);
+      data.controller.active = true; data.task_count = 2;
+      data.state = {status:'stopped',completed:['one','two'],current_task:null};
+      for (const stage of ['Running','Sandbox Testing','Sandbox Fix 1/5','Reviewing Fix','Sandbox Retesting','Publishing']) {
+        data.summary = {stage,current:2,start_utc:'2026-10-25T11:00:00Z'}; await poll();
+        assert.equal(get('run-status').textContent, stage); assert.equal(get('run-task').textContent, '2 / 2');
+        assert.equal(get('run-time').textContent, '01:00:00');
+      }
+      data.controller.active = false; data.summary.verification_status = 'passed'; data.summary.verification_confirmed = true; data.state.publication = {outcome:'pending',finished_utc:'2026-10-25T12:00:00Z'};
+      await poll(); assert.match(get('run-status').textContent, /publication failed/);
+      data.state = {status:'completed'}; data.summary.completion_confirmed = false;
+      await poll(); assert.notEqual(get('run-status').textContent, 'Completed');
+      data.summary.completion_confirmed = true; await poll(); assert.equal(get('run-status').textContent, 'Completed');
+    } else throw Error('Unknown desktop scenario');
+    console.log('UI06 desktop scenario passed: ' + scenario); return;
+  }
   if (scenario) {
     const refs = [
       {ref:'refs/heads/main', sha:'a'.repeat(40)},
@@ -215,14 +341,15 @@ const click = async id => { await get(id).onclick(); await flush(); };
   assert(!calls.some(call => call[0] === 'start_audit'));
   assert.deepEqual(get('audit-model').children.map(n => n.value), ['', 'explicit-auditor', 'real-fast', 'real-reviewer'], 'Audit offers every catalog model with its supported efforts');
   get('audit-model').value = 'explicit-auditor'; get('audit-model').onchange();
-  assert.deepEqual(get('effort-audit').children.map(n => n.value), ['low','high']);
+  assert.deepEqual(get('effort-audit').children.map(n => n.value), ['low','high','']);
   get('effort-audit').value = 'low'; get('effort-audit').onchange();
   get('model-a').value = 'real-fast'; get('model-a').onchange();
-  assert.equal(get('effort-a').value, 'minimal');
-  assert.deepEqual(get('effort-a').children.map(n => n.value), ['minimal','medium']);
+  assert.equal(get('effort-a').value, '', 'A new model needs explicit supported reasoning');
+  assert.deepEqual(get('effort-a').children.map(n => n.value), ['minimal','medium','']);
   get('effort-a').value = 'medium'; get('effort-a').onchange();
   get('model-a').value = 'real-reviewer'; get('model-a').onchange();
-  assert.equal(get('effort-a').value, 'high', 'Changing model resets unsupported effort to real default');
+  assert.equal(get('effort-a').value, '', 'Changing model never substitutes an unsupported effort');
+  get('effort-a').value = 'high'; get('effort-a').onchange();
   get('model-b').value = 'real-reviewer'; get('model-b').onchange();
   get('effort-b').value = 'xhigh'; get('effort-b').onchange();
   await click('save-models');
@@ -246,7 +373,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
     await click('start-audit');
     assert.equal(calls.length, beforeBlockedAudit, 'Blocked audit never invokes the bridge');
     assert.equal(get('configuration').hidden, false);
-    const guidance = get('configuration-status').textContent;
+    const guidance = get('message').textContent;
     assert(guidance.includes('compatible Plan Audit model saved in Configuration'));
     assert(guidance.includes('--repo PATH'));
     assert(guidance.includes('switch its branch with Git before starting the app'));
@@ -265,7 +392,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await click('start-audit'); assert.equal(calls.length, auditCalls, 'No concurrent audit');
   assert(get('start').disabled && get('browse-plan').disabled);
   releaseAudit(); await auditing;
-  assert.deepEqual(calls.at(-1), ['start_audit', 'explicit-auditor', 'Exact goal', false]);
+  assert.deepEqual(calls.at(-1), ['start_audit', 'explicit-auditor', 'Exact goal', false, true]);
   // A completed bridge action must stay disabled until its resulting snapshot arrives.
   let releaseAfterAction;
   pendingSnapshot = new Promise(resolve => { releaseAfterAction = resolve; });
@@ -457,8 +584,9 @@ const click = async id => { await get(id).onclick(); await flush(); };
   futureModel.efforts = ['future_effort_2']; futureModel.default = 'future_effort_2';
   await poll();
   get('model-a').value = 'real-fast'; get('model-a').onchange();
-  assert.deepEqual(get('effort-a').children.map(n => n.value), ['future_effort_2']);
-  assert.equal(get('effort-a').value, 'future_effort_2');
+  assert.deepEqual(get('effort-a').children.map(n => n.value), ['future_effort_2','']);
+  assert.equal(get('effort-a').value, '', 'Future effort also requires explicit selection');
+  get('effort-a').value = 'future_effort_2'; get('effort-a').onchange();
   // Saving without plan/batch authorization survives a new JavaScript startup.
   data.controller.repo = data.controller.plan = data.controller.configuration = null;
   data.controller.configuration_ready = data.controller.start_ready = data.controller.audit_ready = false;
@@ -482,7 +610,8 @@ const click = async id => { await get(id).onclick(); await flush(); };
   data.controller.preferences_error = 'Unavailable model. Review selections and Save models.';
   await poll();
   assert.equal(get('model-b').value, '');
-  assert(get('model-b').children.some(n => n.textContent.includes('retired-model')));
+  assert(get('model-b').children.find(n => n.value === '').disabled, 'Retired model leaves a disabled unselected placeholder');
+  assert.deepEqual(get('model-b').children.filter(n => n.value).map(n => n.value), data.controller.models.map(m => m.model), 'Only real catalog IDs are selectable');
   assert(get('model-preferences-status').textContent.includes('Review selections'));
   assert(get('start').disabled && get('start-audit').disabled);
   // Render the actual distinct local/remote refs and send their exact SHA to
@@ -498,7 +627,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await click('github-create');
   assert.deepEqual(calls.at(-1), ['select_github_ref', 'owner/repo', 'work/custom', refs[1].ref, refs[1].sha, true]);
   assert(get('github-status').textContent.includes('Cancelled'));
-  data.summary = {verification_status:'passed'};
+  data.summary = {verification_status:'passed', verification_confirmed:true};
   data.state = {status:'stopped', auto_push:{repository:'owner/repo', branch:'work/custom'}, publication:{outcome:'pending'}};
   await poll(); assert(get('publication-status').textContent.includes('passed locally'));
   assert(get('publication-status').textContent.includes('not confirmed'));

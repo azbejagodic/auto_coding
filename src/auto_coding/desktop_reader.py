@@ -166,11 +166,14 @@ def run_summary(data, manifest):
     if start is None:
         start = next((_utc(e.get("timestamp_utc")) for e in events
                       if e.get("event") == "run_started" and _utc(e.get("timestamp_utc"))), None)
-    lifecycle = [e for e in events if e.get("event") in (
+    timeline = [e for e in data['events'] if not state.get('run_id') or e.get('run_id') == state['run_id']]
+    lifecycle = [e for e in timeline if (e.get('actor') == 'Git' and e.get('event') in ('push_started', 'push_finished'))
+                 or e.get('actor') == 'controller' and e.get("event") in (
         "run_started", "resume_started", "stopped", "run_completed",
+        "sandbox_correction_reserved", "sandbox_correction_checkpoint", "sandbox_correction_stopped",
         "final_verification_started", "final_verification_finished")]
     last = lifecycle[-1] if lifecycle else {}
-    terminal = (last.get("event") in ("stopped", "run_completed")
+    terminal = (last.get("event") in ("stopped", "run_completed", "sandbox_correction_stopped", "push_finished")
                 or last.get("event") == "final_verification_finished" and last.get("outcome") == "failed")
     end = _utc(last.get("timestamp_utc")) if terminal else None
     verification = state.get("final_verification_result")
@@ -188,8 +191,33 @@ def run_summary(data, manifest):
     metadata = last.get("metadata")
     error = (verification.get("outcome") if verification.get("status") == "failed" else
              metadata.get("reason") if last.get("event") == "stopped" and isinstance(metadata, dict) else None)
+    stage, correction_round, repairing = None, 0, False
+    for event in timeline:
+        actor, name = event.get('actor'), event.get('event')
+        details = event.get('metadata')
+        if actor == 'controller' and name == 'sandbox_correction_reserved' and isinstance(details, dict):
+            number = details.get('round')
+            if type(number) is int and 1 <= number <= 5:
+                correction_round, repairing = number, True
+                stage = f'Sandbox Fix {number}/5'
+        elif actor == 'Codex B' and name == 'review_started' and repairing:
+            stage = 'Reviewing Fix'
+        elif actor == 'Codex A' and name == 'process_started' and repairing:
+            stage = f'Sandbox Fix {correction_round}/5'
+        elif actor == 'controller' and name == 'sandbox_correction_checkpoint':
+            repairing, stage = False, 'Sandbox Retesting'
+        elif actor == 'controller' and name == 'final_verification_started':
+            stage = 'Sandbox Retesting' if correction_round else 'Sandbox Testing'
+        elif actor == 'Git' and name == 'push_started':
+            stage = 'Publishing'
+        elif actor == 'controller' and name in ('run_started', 'resume_started'):
+            stage = None
+    if data['state_error'] or data['event_errors']:
+        stage = None
     return {"current": position, "completed": len(completed) if valid_completed else None,
+            'stage': stage,
             "completion_confirmed": complete, "verification_status": verification.get("status"),
+            'verification_confirmed': verified and not data['state_error'] and not data['event_errors'],
             "error": error, "execution_open": bool(lifecycle) and not terminal,
             "start_utc": start.isoformat() if start else None,
             "duration_seconds": (end - start).total_seconds() if start and end and end >= start else None,

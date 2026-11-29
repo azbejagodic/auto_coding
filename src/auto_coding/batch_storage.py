@@ -158,13 +158,17 @@ class BatchStorage:
         self.error = None
 
     def status(self, forbidden=()):
+        if self.selected is None:
+            return dict(parent=str(self.parent), selected=None, ready=False,
+                        error=self.error or 'Choose or create a batch, then Save.',
+                        status='unavailable' if self.error and self.error.startswith('Saved batch unavailable:') else 'unselected')
         try:
             self.require(forbidden)
             error = None
         except (OSError, ValueError, TypeError, KeyError) as exc:
             error = 'Batch unavailable: ' + str(exc) + ' Restore it or select a valid batch and Save.'
         return dict(parent=str(self.parent), selected=str(self.selected) if self.selected else None,
-                    ready=error is None, error=error)
+                    ready=error is None, error=error, status='unavailable' if error else 'saved')
 
 
 def import_plan(batch, source, forbidden=()):
