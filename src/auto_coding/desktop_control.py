@@ -68,6 +68,8 @@ class DesktopController:
         self._catalog_lock = threading.Lock()
         self._preferences_lock = threading.RLock()
         self._discovery_thread = None
+        self.workspace_selection = None
+        self._publication_consent = None
 
     def batch_status(self):
         return self.batch.status((self.repo,) if self.repo else ())
@@ -208,8 +210,11 @@ class DesktopController:
         _, digest = load_tasks(self.plan)
         if self.plan.suffix.lower() != '.json' or check.get('errors'):
             raise ValueError('Choose a valid JSON plan and verified feature branch. ' + ' '.join(check.get('errors', [])))
-        return {'repo': str(self.repo), 'plan': str(self.plan), 'plan_sha256': digest,
-                'branch': check['branch']}
+        identity = {'repo': str(self.repo), 'plan': str(self.plan), 'plan_sha256': digest,
+                    'branch': check['branch']}
+        if self.workspace_selection is not None:
+            identity['workspace'] = self.workspace_selection
+        return identity
 
     def configuration_status(self):
         try:
@@ -316,15 +321,112 @@ class DesktopController:
         return False
 
     def _workspace_manager(self):
-        manager = GitHubWorkspaceManager(active_check=self.checkout_busy)
+        manager = GitHubWorkspaceManager(active_check=self.checkout_busy,
+            local_path=self.repo if self.repository and not managed_lock(self.repo) else None)
         manager.runs_dir = self.runs_dir
         return manager
+
+    def _restore_workspace_selection(self):
+        path = self.settings_path.with_name('workspace-selection.json')
+        if not path.exists():
+            return
+        choice = read_settings(path)
+        if choice.get('path') != str(self.repo):
+            return
+        manager = GitHubWorkspaceManager(local_path=self.repo)
+        manager._verify(choice['repository'], self.repo, None)
+        if (manager._status(self.repo)['branch'] == choice['branch']
+                and choice.get('destination') == 'refs/heads/' + choice['branch']):
+            manager._git(self.repo, 'merge-base', '--is-ancestor', choice['base_sha'], 'HEAD')
+            self.repository, self.workspace_selection = choice['repository'], choice
+
+    def select_github_ref(self, repository, name, source_ref, source_sha, *, create, confirm):
+        status = self.job_status()
+        if status['active'] is not False or status.get('uncertain'):
+            raise ValueError('Repository selection is locked while active or uncertain.')
+        if repository != self.repository:
+            raise ValueError('Connect the selected repository first.')
+        result = self._workspace_manager().select_ref(repository, name, source_ref, source_sha,
+                                                     create=create, confirm=confirm)
+        if not result.get('cancelled'):
+            choice = result['selection']
+            write_settings(self.settings_path.with_name('workspace-selection.json'), choice,
+                           forbidden=(SOURCE, self.repo))
+            self.workspace_selection = choice
+            self._publication_consent = None
+            self._configuration_identity = None
+            self.logs = None  # An earlier audit cannot authorize this new selection.
+        return {'ok': True, **result}
+
+    def use_local_github(self, repository):
+        """Associate the already selected local checkout without cloning or fetching."""
+        from auto_coding.github_workspace import normalize_repository
+        status = self.job_status()
+        if status['active'] is not False or status.get('uncertain') or self.repo is None:
+            raise ValueError('Select an idle local checkout first.')
+        identity = normalize_repository(repository)[0]
+        manager = GitHubWorkspaceManager(local_path=self.repo, active_check=self.checkout_busy)
+        manager._verify(identity, self.repo, None)
+        self.repository = identity
+        self.workspace_selection = None
+        self._publication_consent = None
+        self._configuration_identity = None
+        return {'ok': True, 'repository': identity, 'path': str(self.repo)}
+
+    def publication_choice(self):
+        if not self.repository or not self.repo:
+            raise ValueError('Select a verified GitHub checkout before authorizing publication.')
+        manager = self._workspace_manager()
+        identity, _, repo, metadata, _ = manager._paths(self.repository)
+        manager._verify(identity, repo, metadata)
+        manager._publication_tree(repo)
+        branch = manager._status(repo)['branch']
+        manager._branch(repo, branch)
+        sha = manager._git(repo, 'rev-parse', 'HEAD')
+        for args in (('remote', 'get-url', '--all', 'origin'),
+                     ('remote', 'get-url', '--push', '--all', 'origin')):
+            from auto_coding.github_workspace import normalize_repository
+            if normalize_repository(manager._git(repo, *args))[0] != identity:
+                raise ValueError('Selected remote identity changed.')
+        remote = manager.remote_head(repo, branch)
+        return {'repository': identity, 'path': str(repo), 'branch': branch,
+                'starting_head': sha, 'base_sha': (self.workspace_selection or {}).get('base_sha', sha),
+                'source_ref': (self.workspace_selection or {}).get('source_ref', 'refs/heads/' + branch),
+                'expected_remote': remote, 'final_only': True}
+
+    @serialized_launch
+    def retry_publication(self):
+        """Retry only the saved publication; never launch A/B or a test process."""
+        try:
+            status = self.job_status()
+            if status['active'] is not False or status.get('uncertain') or self.logs is None:
+                raise ValueError('Publication retry requires an idle verified run.')
+            self._workspace_manager()._idle(self.repo)
+            state = plan_audit.read_json(self.logs / 'state.json', limit=16 * 1024 * 1024)
+            config = state.get('auto_push') or {}
+            if (not config.get('final_only') or state.get('repo') != str(self.repo)
+                    or state.get('status') not in {'stopped', 'completed'}
+                    or state.get('pending_checkpoint') or state.get('pending_review')
+                    or not simple_run.final_evidence_valid(self.repo, self.logs, state)):
+                raise ValueError('Publication retry requires the unchanged HEAD and valid full final receipt.')
+            events = simple_run.EventLog(self.logs / 'events.jsonl', state['run_id'])
+            if not simple_run.publish_approved(self.repo, state, self.logs / 'state.json', events, require_receipt=True):
+                return self._fail('Not published. Local verified commits preserved; inspect publication diagnostics.')
+            state['status'] = 'completed'
+            state['current_task'] = None
+            simple_run.save_json(self.logs / 'state.json', state)
+            events.emit('controller', 'run_completed', 'success', evidence={'state': 'state.json'})
+            return {'ok': True, 'published': True, 'message': 'Exact verified HEAD confirmed on the authorized remote branch.'}
+        except (OSError, ValueError, KeyError, TypeError, PilotError) as exc:
+            return self._fail(str(exc))
 
     def github(self, action, repository=None, **kwargs):
         try:
             if action not in {"list_repositories", "connect", "branches", "fetch", "create_branch", "checkout_branch", "push_eligibility", "push_approved"}:
                 raise ValueError("Unsupported workspace operation.")
             manager = self._workspace_manager()
+            if action == 'connect':
+                manager.local_path = None
             if action == "list_repositories":
                 return {"ok": True, **manager.list_repositories()}
             if action not in {"branches", "push_eligibility"}:
@@ -339,6 +441,9 @@ class DesktopController:
             if action == "connect":
                 self.repo = Path(result["path"])
                 self.repository = result["repository"]
+                self.workspace_selection = None
+                self._publication_consent = None
+                self._restore_workspace_selection()
                 self.load_configuration()
             return {"ok": True, **result}
         except (OSError, ValueError) as exc:
@@ -377,13 +482,16 @@ class DesktopController:
             repo = validate_repository_root(path, run_command=bounded_run)
             self.repo = repo
             self.repository = None
+            self.workspace_selection = None
+            self._publication_consent = None
+            self._restore_workspace_selection()
             if self._configuration_identity and self._configuration_identity['repo'] != str(repo):
                 self.catalog = []
                 self.catalog_error = 'Checkout changed. Refresh Codex models and apply configuration.'
             self.load_configuration()
             self.error = None
             return {"ok": True, "path": str(repo), "error": None}
-        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
             self.repo = None
             self.repository = None
             self.error = f"Repository validation failed: {exc}"
@@ -787,8 +895,8 @@ class DesktopController:
                     raise ValueError("The selected run's child process is still active. Wait for it to stop before resuming.")
                 if self._other_active_run(): raise ValueError("An earlier desktop run is still active. Reopen its logs and wait for it to stop.")
                 self._validate()
-                if self._batch_required and auto_push:
-                    raise ValueError('New batch runs do not authorize auto-push.')
+                if auto_push and self._publication_consent != self.publication_choice():
+                    raise ValueError('Publication requires native consent for this exact repository, destination and starting commit.')
                 if type(auto_push) is not bool or (auto_push and not self.repository):
                     raise ValueError("Auto-push requires an explicitly selected managed GitHub repository.")
                 if not 1 <= attempts <= 10: raise ValueError("Attempts must be between 1 and 10.")
@@ -859,6 +967,9 @@ class DesktopController:
             config = read_run(self.logs).get("state", {}).get("auto_push")
         elif auto_push:
             config = {"repository": self.repository, "branch": self.preflight()["branch"]}
+            if self._publication_consent:
+                config = dict(self._publication_consent, launch_id=self.logs.name)
+                self._publication_consent = None
         profile = self.saved_model_profile() if resume else self.configuration
         if profile:
             if not self.refresh_models()['ok']:

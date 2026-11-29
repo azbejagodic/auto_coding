@@ -807,32 +807,60 @@ def recover_checkpoint(repo: Path, state: dict, state_path: Path, events: EventL
     save_json(state_path, state)
 
 
-def publish_approved(repo, state, state_path, events):
+def publish_approved(repo, state, state_path, events, *, require_receipt=False):
     """Reconcile with the remote even when a previous saved result says published."""
     assert_test_process_safe(repo)
     assert_process_safe(repo)
     require_run_branch(repo, state.get("branch"))
     config = state.get("auto_push")
+    if not config:
+        return True
     records = [r for r in state["history"] if r.get("commit")]
+    if not final_evidence_valid(repo, state_path.parent, state):
+        if require_receipt:
+            raise PilotError('Publication receipt or final HEAD changed; publication blocked')
+        return True  # Opt-in publication never publishes intermediate checkpoints.
+    if config.get('final_only'):
+        if state.get('final_test_backend') != 'windows-sandbox':
+            raise PilotError('Native publication requires a valid full Sandbox receipt')
+        if (state.get('safe_stop') or state.get('uncertain_process') or state.get('uncertain_test')
+                or state.get('pending_review') or state.get('pending_checkpoint')
+                or state.get('status') == 'failed' or stop_control.pending(state_path.parent, state)):
+            raise PilotError('Stopped, unfinished or uncertain runs cannot publish')
+        manifest = source_integrity.load(state_path.parent / 'run-manifest.json')
+        authorization = source_integrity.load(state_path.parent / 'publication-authorization.json')
+        if (authorization != config or config.get('launch_id') != state_path.parent.name
+                or config.get('path') != str(repo.resolve())
+                or config.get('starting_head') != state.get('initial_git_head')
+                or manifest.get('publication_authorization') != config
+                or manifest.get('run_id') != state.get('run_id')
+                or manifest.get('initial_git_head') != config['starting_head']):
+            raise PilotError('Publication authorization differs from the verified run identity')
+        verify_resume_git(repo, state, manifest, [{'id': ident} for ident in state['completed']])
     if sandbox_repair.enabled(state):
-        if not final_evidence_valid(repo, state_path.parent, state):
-            return True  # Publication is deferred until the fresh complete final pass.
         records += [item['record'] for item in state.get('sandbox_correction_checkpoints', [])]
-    if not config or not records:
+    if not records:
         return True
     record = records[-1]
     sha = record["commit"]
     publication = {"commit": sha, "task": record["task"], "outcome": "pending",
                    "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat()}
     state["publication"] = publication
+    if config.get('final_only'):
+        previous_attempts = state.get('publication_attempts', 0)
+        if type(previous_attempts) is not int or previous_attempts < 0:
+            raise PilotError('Publication attempt count is invalid')
+        state['publication_attempts'] = min(previous_attempts + 1, 3)
+        publication['run_id'] = state['run_id']
     state["status"] = "stopped"  # Durable retry point before any network operation.
     save_json(state_path, state)
     events.emit("Git", "push_started", "started", task_id=record["task"],
                 metadata={"commit": sha, "branch": config["branch"], "local": "approved"})
     manager = GitHubWorkspaceManager(state_path.parent)
     try:
+        options = {'authorization': config, 'reconcile_only': previous_attempts >= 3} if config.get('final_only') else {}
         manager.publish_checkpoint(repo, config["repository"], config["branch"], sha,
-                                   {r["commit"]: r for r in records})
+                                   {r["commit"]: r for r in records}, **options)
     except WorkspaceError as exc:
         publication.update(outcome="pending", error_code=exc.code,
                            finished_utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
@@ -2330,6 +2358,18 @@ def _run(plan: Path, repo: Path, logs: Path, *, create_repo=False, resume=False,
         raise PilotError("Log directory must be outside the target project")
     logs.mkdir(parents=True, exist_ok=True)
     state_path = logs / "state.json"
+    authorization_path = logs / 'publication-authorization.json'
+    if authorization_path.exists():
+        authorization = source_integrity.load(authorization_path)
+        if (not isinstance(authorization, dict) or not auto_push or authorization.get('repository') != auto_push['repository']
+                or authorization.get('branch') != auto_push['branch']
+                or authorization.get('path') != str(repo)
+                or authorization.get('launch_id') != logs.name
+                or authorization.get('final_only') is not True):
+            raise PilotError('Publication differs from native launch authorization')
+        auto_push = authorization
+        if not state_path.exists() and authorization.get('starting_head') != head(repo):
+            raise PilotError('Publication starting commit changed before run initialization')
     if state_path.exists():
         if not resume:
             raise PilotError("Existing run logs; use --resume (never overwrite a run)")
@@ -2553,7 +2593,11 @@ def _run(plan: Path, repo: Path, logs: Path, *, create_repo=False, resume=False,
                     "start_time_utc": created, "target_repo": str(repo), "branch": selected_branch,
                     "plan_audit": audit_binding}
         state['model_profile'] = manifest['model_profile'] = model_profile
+        if auto_push and auto_push.get('final_only'):
+            manifest['publication_authorization'] = auto_push
         bind_verification(state, manifest, requested_policy, controller_tests, resume=False)
+        if auto_push and auto_push.get('final_only') and state['final_test_backend'] != 'windows-sandbox':
+            raise PilotError('Native publication requires the final full Windows Sandbox verification backend')
         if 'sandbox_correction' in state['final_verification']:
             if state['final_test_backend'] != 'windows-sandbox':
                 raise PilotError('Sandbox correction requires the Windows Sandbox backend')
@@ -2577,8 +2621,18 @@ def _run(plan: Path, repo: Path, logs: Path, *, create_repo=False, resume=False,
             windows_sandbox.trusted_sandbox_management.check_compatibility(repo, logs, state['final_verification'])
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             raise PilotError(f'Windows Sandbox startup compatibility failed before coding: {exc}') from exc
-    if not state.get("pending_review") and not publish_approved(repo, state, state_path, events):
+    publication_ready = bool(auto_push and final_evidence_valid(repo, logs, state))
+    if not state.get("pending_review") and not publish_approved(repo, state, state_path, events,
+                                                               require_receipt=publication_ready):
         return 1
+    if (publication_ready and state.get('completed') == [task['id'] for task in tasks]
+            and not state.get('pending_review') and not state.get('pending_checkpoint')
+            and final_evidence_valid(repo, logs, state)):
+        state['status'] = 'completed'
+        state['current_task'] = None
+        save_json(state_path, state)
+        events.emit('controller', 'run_completed', 'success', evidence={'state': 'state.json'})
+        return 0  # Publication-only recovery reuses the exact verified receipt.
     events.emit("controller", "plan_validated", "success", metadata={"task_count": len(tasks), "plan_sha256": plan_sha})
     schema_path = logs / "review-schema.json"
     schema_path.write_text(json.dumps(VERDICT_SCHEMA, indent=2), encoding="utf-8")
@@ -2797,7 +2851,7 @@ def _run(plan: Path, repo: Path, logs: Path, *, create_repo=False, resume=False,
         return 1
     if stop_at_task_boundary(repo, logs, state, state_path, events):
         return 1
-    if sandbox_repair.enabled(state) and not publish_approved(repo, state, state_path, events):
+    if auto_push and not publish_approved(repo, state, state_path, events, require_receipt=True):
         return 1
     state["status"] = "completed"
     state["current_task"] = None

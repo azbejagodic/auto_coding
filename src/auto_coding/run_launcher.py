@@ -58,6 +58,17 @@ def launch_runner(state, *, repo, plan, logs, attempts, resume=False, publicatio
     if approved_audit is not None:
         argv.extend(["--approved-audit", str(approved_audit)])
     if publication:
+        if publication.get('final_only'):
+            from auto_coding.desktop_settings import read_settings, write_settings
+            authorization_path = logs / 'publication-authorization.json'
+            if resume:
+                if read_settings(authorization_path) != publication:
+                    raise ValueError('Saved publication authorization changed; resume cannot replace consent.')
+            elif authorization_path.exists():
+                raise ValueError('Publication authorization already exists; new launches cannot replace consent.')
+            else:
+                write_settings(authorization_path, publication,
+                               forbidden=(repo, Path(__file__).resolve().parents[2]))
         argv.extend(["--auto-push-repository", publication["repository"],
                      "--auto-push-branch", publication["branch"]])
     if model_options:

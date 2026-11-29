@@ -193,7 +193,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await click('start-audit'); assert.equal(calls.length, auditCalls, 'No concurrent audit');
   assert(get('start').disabled && get('browse-plan').disabled);
   releaseAudit(); await auditing;
-  assert.deepEqual(calls.at(-1), ['start_audit', 'explicit-auditor', 'Exact goal']);
+  assert.deepEqual(calls.at(-1), ['start_audit', 'explicit-auditor', 'Exact goal', false]);
   // A completed bridge action must stay disabled until its resulting snapshot arrives.
   let releaseAfterAction;
   pendingSnapshot = new Promise(resolve => { releaseAfterAction = resolve; });
@@ -266,7 +266,7 @@ const click = async id => { await get(id).onclick(); await flush(); };
   await poll();
   get('model-a').focus(); await poll();
   assert.equal(document.activeElement, get('model-a'), 'Polling preserves keyboard focus');
-  await click('start'); assert.deepEqual(calls.at(-1), ['start', 3]);
+  await click('start'); assert.deepEqual(calls.at(-1), ['start', 3, false]);
   assert(get('message').textContent.includes('Cancelled'));
   failStatus = true; await poll();
   assert(get('start').disabled); assert.notEqual(get('audit-result').className, 'pill green');
@@ -413,5 +413,27 @@ const click = async id => { await get(id).onclick(); await flush(); };
   assert(get('model-b').children.some(n => n.textContent.includes('retired-model')));
   assert(get('model-preferences-status').textContent.includes('Review selections'));
   assert(get('start').disabled && get('start-audit').disabled);
+  // Render the actual distinct local/remote refs and send their exact SHA to
+  // the native bridge. JavaScript never manufactures a confirmation flag.
+  const refs = [{ref:'refs/heads/topic', sha:'a'.repeat(40)},
+                {ref:'refs/remotes/origin/topic', sha:'b'.repeat(40)}];
+  api.github_branches = async repository => { calls.push(['github_branches', repository]); return {ok:true, refs}; };
+  api.select_github_ref = async (...args) => { calls.push(['select_github_ref', ...args]); return {ok:true, cancelled:true}; };
+  get('github-repository').value = 'owner/repo';
+  await click('github-refs');
+  assert.deepEqual(get('github-source').children.map(n => n.textContent), refs.map(ref => ref.ref + ' @ ' + ref.sha));
+  get('github-source').value = '1'; get('github-destination').value = 'work/custom';
+  await click('github-create');
+  assert.deepEqual(calls.at(-1), ['select_github_ref', 'owner/repo', 'work/custom', refs[1].ref, refs[1].sha, true]);
+  assert(get('github-status').textContent.includes('Cancelled'));
+  data.summary = {verification_status:'passed'};
+  data.state = {status:'stopped', auto_push:{repository:'owner/repo', branch:'work/custom'}, publication:{outcome:'pending'}};
+  await poll(); assert(get('publication-status').textContent.includes('passed locally'));
+  assert(get('publication-status').textContent.includes('not confirmed'));
+  data.state.publication = {outcome:'published', commit:'c'.repeat(40), finished_utc:'2026-01-01T00:00:00Z'};
+  await poll(); assert(get('publication-status').textContent.includes('Remote confirmed: owner/repo / work/custom'));
+  assert(get('publication-status').textContent.includes('c'.repeat(40)));
+  data.controller.active = true; await poll();
+  for (const id of ['github-source','github-destination','github-create','github-select','github-publish']) assert(get(id).disabled);
   console.log('Dashboard selection, audit, authorization, recovery, export and state contracts passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

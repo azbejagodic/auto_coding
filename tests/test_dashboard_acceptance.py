@@ -49,6 +49,7 @@ class Child:
 
 class DashboardAcceptanceTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {'AUTOCODING_FINAL_TEST_BACKEND': 'mxc'}))
         self.enterContext(patch('auto_coding.desktop_control.load_catalog', return_value=catalog_fixture()))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

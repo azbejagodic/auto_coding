@@ -46,6 +46,7 @@ h1{font-size:25px;line-height:1.5;margin:0 0 14px;color:#ddd}
 .configuration-page h2{font-size:22px;margin:0;color:#ddd}
 .configuration-page label{display:block;font-size:16px;margin:14px 0 6px}
 .configuration-page input,.configuration-page select{background:#161616;border:1px solid #555;border-radius:10px;padding:10px 12px;width:100%;min-width:0;font-size:17px}
+.configuration-page input[type=checkbox]{width:auto}
 .configuration-page button{font-size:16px;padding:10px 18px;min-height:46px}
 .configuration-page .notice{font-size:14px}
 .storage-row,.section-heading{display:flex;align-items:center;gap:12px}
@@ -75,6 +76,7 @@ select{min-width:0;max-width:100%}
 <div class="controls"><button id="start" class="filled" disabled aria-describedby="start-reason"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/></svg><span id="start-label">Start</span></button><button id="stop" disabled title="Stop after current task" aria-label="Stop after current task"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/></svg>Stop</button><button id="download-logs" disabled><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v13m-5-5 5 5 5-5M3 15v5h18v-5"/></svg>Download Logs</button></div>
 <span id="start-reason" hidden>Start requires verified approval for the exact selected inputs.</span>
 <dl class="run-summary"><div><dt>Status</dt><dd id="run-status" role="status" aria-live="polite">Idle</dd></div><div><dt>Task</dt><dd id="run-task">-- / --</dd></div><div><dt>Time</dt><dd id="run-time">--:--:--</dd></div></dl>
+<p id="publication-status" class="notice" role="status" aria-live="polite"></p>
 <p id="progress-error" class="notice red" role="alert"></p>
 </section>
 <p id="message" class="notice" role="status" aria-live="polite"></p>
@@ -93,6 +95,17 @@ select{min-width:0;max-width:100%}
 <div class="model-column"><h3>Codex B</h3><label for="model-b">Model</label><select id="model-b"></select><label for="effort-b">Reasoning</label><select id="effort-b"></select></div>
 </div>
 <p id="catalog-status" class="notice" role="status" aria-live="polite"></p><p id="model-preferences-status" class="notice" role="status" aria-live="polite"></p><p id="configuration-readiness" class="notice" role="status" aria-live="polite"></p><p id="configuration-status" class="notice" role="status" aria-live="polite"></p>
+</section>
+<hr class="section-divider">
+<section aria-labelledby="repository-title"><h2 id="repository-title">Repository &amp; Branch</h2>
+<label for="github-repository">GitHub OWNER/REPO</label><input id="github-repository" list="github-discovered"><datalist id="github-discovered"></datalist>
+<div class="controls"><button id="github-discover">Discover repositories</button><button id="github-connect">Open managed checkout</button><button id="github-local">Choose local checkout</button><button id="github-associate">Use selected local checkout</button></div>
+<div class="controls"><button id="github-refs">Read local refs</button><button id="github-fetch">Fetch explicitly</button></div>
+<label for="github-source">Exact source ref and commit (local refs include unpublished branches)</label><select id="github-source"></select>
+<label for="github-destination">Development destination branch</label><input id="github-destination">
+<div class="controls"><button id="github-create">Create from selected commit</button><button id="github-select">Select existing development branch</button></div>
+<label><input id="github-publish" type="checkbox"> Publish after final full Sandbox success (native authorization required before coding)</label>
+<button id="github-retry">Retry saved publication only</button><p id="github-status" class="notice" role="status"></p>
 </section>
 </section></main>
 <script>
@@ -169,6 +182,7 @@ function updateControls() {
   const c = latest?.controller || {}, audit = c.audit || {};
   const locked = busy || !ready || c.active !== false || c.uncertain;
   controls.forEach(id => { get(id).disabled = locked; });
+  ['github-repository','github-source','github-destination','github-discover','github-connect','github-local','github-associate','github-refs','github-fetch','github-create','github-select','github-publish','github-retry'].forEach(id => { get(id).disabled = locked; });
   get('browse-plan').disabled = locked;
   get('browse-plan').title = c.active !== false || c.uncertain
     ? 'Selections are locked while running or process status is uncertain'
@@ -242,6 +256,12 @@ function render(data) {
   }
 
   get('run-status').textContent = runPresentation(data).label;
+  const publication = data.state?.publication, publicationConfig = data.state?.auto_push;
+  get('publication-status').textContent = data.summary?.verification_status === 'passed'
+    ? publication?.outcome === 'published'
+      ? 'Remote confirmed: ' + (publicationConfig?.repository || '') + ' / ' + (publicationConfig?.branch || '') + ' @ ' + publication.commit + ' (' + publication.finished_utc + ')'
+      : 'Final verification passed locally. ' + (publicationConfig ? 'Publication is not confirmed; local commits are preserved.' : 'Automatic publication is off.')
+    : publicationConfig ? 'Not published. Waiting for complete final verification.' : '';
   const reconciled = runPresentation(data).label === 'Completed'
     || c.active === false && !c.uncertain && data.state?.status === 'checkpointing';
   const errors = [...(c.repo || c.plan || c.logs ? git.errors || [] : []), ...Object.values(c.validation_errors || {}), c.selection_error, git.resume_error, git.start_error, reconciled ? null : c.error, data.summary?.error];
@@ -278,9 +298,9 @@ async function act(method) {
   try {
     if (refreshing) await refreshing;
     if (launch && (latest?.controller?.active !== false || latest?.controller?.uncertain || (method === 'resume' ? !resumable() : !approved()))) throw Error('Selection or authorization changed. Review current status.');
-    const args = launch ? [profile().attempts] : [];
+    const args = launch ? (method === 'start' ? [profile().attempts, get('github-publish').checked === true] : [profile().attempts]) : [];
     if (method === 'stop_after_task') args.push(latest?.controller?.stop_identity);
-    if (method === 'start_audit') args.push(get('audit-model').value.trim(), profile().goal);
+    if (method === 'start_audit') args.push(get('audit-model').value.trim(), profile().goal, get('github-publish').checked === true);
     const result = await window.pywebview.api[method](...args);
     if (method === 'select_plan' && result.ok && !result.cancelled) {
       const snapshot = await window.pywebview.api.snapshot(); render(snapshot);
@@ -328,6 +348,41 @@ get('effort-audit').onchange = dirtyConfiguration;
   get('effort-' + role).onchange = dirtyConfiguration;
 });
 get('save-models').onclick = () => workspaceAction('save_model_preferences', [preferences()], 'save-models');
+let githubRefs = [];
+async function githubAction(method, args) {
+  if (busy || !ready) return;
+  busy = true; updateControls();
+  try {
+    const result = await window.pywebview.api[method](...args);
+    if (result.refs) {
+      githubRefs = result.refs; get('github-source').replaceChildren();
+      githubRefs.forEach((ref, index) => { const option = el('option', ref.ref + ' @ ' + ref.sha); option.value = String(index); get('github-source').append(option); });
+      get('github-source').value = githubRefs.length ? '0' : '';
+    }
+    if (result.repositories) {
+      get('github-discovered').replaceChildren();
+      result.repositories.forEach(repo => { const option = el('option', repo); option.value = repo; get('github-discovered').append(option); });
+    }
+    if (result.selection) get('github-publish').checked = false;
+    get('github-status').textContent = result.cancelled ? 'Cancelled. Checkout and saved selection unchanged.' : result.error || result.message || (result.ok ? 'Selection updated. Read refs before choosing a branch.' : 'Action failed.');
+  } catch (error) { get('github-status').textContent = 'Repository operation failed: ' + error; }
+  finally { busy = false; await refresh(false); updateControls(); }
+}
+const githubRepo = () => get('github-repository').value.trim();
+get('github-discover').onclick = () => githubAction('github_repositories', []);
+get('github-connect').onclick = () => githubAction('connect_github', [githubRepo()]);
+get('github-local').onclick = () => githubAction('select_repo', []);
+get('github-associate').onclick = () => githubAction('use_local_github', [githubRepo()]);
+get('github-refs').onclick = () => githubAction('github_branches', [githubRepo()]);
+get('github-fetch').onclick = () => githubAction('fetch_github', [githubRepo()]);
+function githubSelect(create) {
+  const selected = githubRefs[Number(get('github-source').value)];
+  if (!selected) return;
+  githubAction('select_github_ref', [githubRepo(), get('github-destination').value.trim(), selected.ref, selected.sha, create]);
+}
+get('github-create').onclick = () => githubSelect(true);
+get('github-select').onclick = () => githubSelect(false);
+get('github-retry').onclick = () => githubAction('push_approved_commits', []);
 get('nav-dashboard').onclick = () => navigate('dashboard');
 get('nav-configuration').onclick = configure;
 get('browse-plan').onclick = async () => {
@@ -499,17 +554,45 @@ class Bridge:
             return self._github("fetch", repository)
 
     def create_github_branch(self, repository, name, base="main", confirmed_base=False):
+        # Compatibility signature only: a browser boolean cannot authorize Git.
+        return {"ok": False, "error": "Choose a fully qualified source ref and exact SHA, then confirm in the native dialog."}
+
+    def use_local_github(self, repository):
+        self._cancel_automatic_start()
         with self._lock:
-            return self._github("create_branch", repository, name=name,
-                                           base=base, confirmed_base=confirmed_base)
+            try:
+                return self._controller.use_local_github(repository)
+            except (OSError, ValueError) as exc:
+                return self._failure(exc)
+
+    def select_github_ref(self, repository, name, source_ref, source_sha, create=True):
+        self._cancel_automatic_start()
+        with self._lock:
+            try:
+                if type(create) is not bool or self._dialogs is None:
+                    raise ValueError('Exact-ref selection requires a trusted native confirmation.')
+                def confirm(choice):
+                    return self._dialogs.confirm(
+                        f"{'Create' if choice['create'] else 'Select'} development branch?"
+                        f"\nRepository: {choice['repository']}\nLocal checkout: {choice['path']}"
+                        f"\nExact source ref: {choice['source_ref']}\nCommit SHA: {choice['base_sha']}"
+                        f"\nIntended destination: {choice['destination']}"
+                        "\nThe source branch will remain unchanged. Publication requires separate run consent.")
+                result = self._controller.select_github_ref(repository, name, source_ref, source_sha,
+                                                            create=create, confirm=confirm)
+                if result.get('ok') and not result.get('cancelled'):
+                    self._root = None
+                    self._selection_error = None
+                return result
+            except (OSError, ValueError, TypeError) as exc:
+                return self._failure(exc)
 
     def checkout_github_branch(self, repository, name):
-        with self._lock:
-            return self._github("checkout_branch", repository, name=name)
+        return {"ok": False, "error": "Select the exact local ref and SHA using the branch selector."}
 
     def push_approved_commits(self):
         with self._lock:
-            return self._github("push_approved", getattr(self._controller, "repository", None))
+            return self._controller.retry_publication()
 
     def select_plan(self, path=None):
         return self._select("plan", path)
@@ -676,9 +759,12 @@ class Bridge:
                 paths = self._controller.selected_paths()
                 if type(auto_push) is not bool:
                     raise ValueError("Auto-push must be explicitly selected.")
+                saved_publication = None
                 if action == "resume" and self._controller.logs:
-                    auto_push = bool(read_run(self._controller.logs).get("state", {}).get("auto_push"))
+                    saved_publication = read_run(self._controller.logs).get("state", {}).get("auto_push")
+                    auto_push = bool(saved_publication)
                 branch = self._controller.preflight()["branch"]
+                publication = self._controller.publication_choice() if action == 'start' and auto_push else None
                 approval = None
                 if action == "start":
                     approval = self._controller.audit_status()
@@ -698,6 +784,17 @@ class Bridge:
                 model_description = (f"A: {requested_models['model_a']} ({requested_models['effort_a']}); "
                                      f"B: {requested_models['model_b']} ({requested_models['effort_b']})"
                                      if requested_models else 'Original CLI settings; no new model overrides.')
+                destination = publication if action == 'start' else saved_publication
+                publication_description = ''
+                if destination:
+                    publication_description = (
+                        '\nPublish only after final full Sandbox success:'
+                        f"\nGitHub repository: {destination['repository']}"
+                        f"\nDestination: refs/heads/{destination['branch']}"
+                        f"\nExact source ref: {destination.get('source_ref', 'saved original selection')}"
+                        f"\nBase commit: {destination.get('base_sha', 'saved original base')}"
+                        f"\nStarting HEAD: {destination.get('starting_head', 'saved original HEAD')}"
+                        f"\nExpected remote commit: {destination.get('expected_remote') or 'new branch'}")
                 message = (f"{action.upper()} the local runner?\nRepository: {paths['repo']}"
                            + (f"\nManaged GitHub repository: {self._controller.repository}"
                               if getattr(self._controller, 'repository', None) else "")
@@ -708,7 +805,7 @@ class Bridge:
                               if approval is not None else "\nResume uses this run's persisted authorization and recovery checks.")
                            + f"\nAuthorized models/reasoning: {model_description}"
                            + f"\nAttempts: {attempts}\nThe runner may modify and commit project files."
-                           + ("\nAutomatically push approved tasks: ENABLED for this run to origin/" + str(branch)
+                           + (publication_description
                             if auto_push else "\nCheckpoints remain local. No automatic push, merge, force-push or branch creation.")
                            + "\nNO automatic main merge or force push."
                            "\nLocal Codex CLI authentication is required."
@@ -719,6 +816,9 @@ class Bridge:
                     return {"ok": False, "cancelled": True, "error": "Launch cancelled."}
                 if self._controller.preflight()["branch"] != branch:
                     raise ValueError("Git branch changed during confirmation. Inspect the current branch and confirm again.")
+                if publication is not None:
+                    if self._controller.publication_choice() != publication:
+                        raise ValueError('Publication repository, destination, remote or starting commit changed during confirmation.')
                 if approval is not None:
                     current = self._controller.audit_status()
                     if (not current.get("start_approved")
@@ -737,7 +837,12 @@ class Bridge:
                     options['start_guard'] = lambda: self._automatic_spawn(automatic)
                 if action == "start" and auto_push:
                     options["auto_push"] = True
-                result = getattr(self._controller, action)(**options)
+                    self._controller._publication_consent = publication
+                try:
+                    result = getattr(self._controller, action)(**options)
+                finally:
+                    if publication is not None:
+                        self._controller._publication_consent = None
                 # Even a failed launch may have created useful diagnostic logs.
                 if self._controller.logs is not None:
                     self._root = self._controller.logs
@@ -748,7 +853,7 @@ class Bridge:
     def start(self, attempts=3, auto_push=False):
         return self._launch("start", attempts, auto_push)
 
-    def start_audit(self, model="", goal="", *, correction=False):
+    def start_audit(self, model="", goal="", auto_push=False, *, correction=False):
         # Install the new session ticket before waiting for the bridge lock so
         # Stop during that wait cannot be lost by replacing its cancelled event.
         with self._auto_spawn_lock:
@@ -803,7 +908,7 @@ class Bridge:
                         if (saved_intent['identity'] != context['identity']
                                 or saved_intent['configuration'] != context['configuration']):
                             raise ValueError('Audit inputs changed during launch.')
-                        self._automatic_start = dict(context=context, cancel=cancel,
+                        self._automatic_start = dict(context=context, cancel=cancel, auto_push=auto_push is True,
                             controller=self._controller, logs=self._controller.logs,
                             process=self._controller.process, intent=saved_intent)
                     except Exception as exc:
@@ -903,7 +1008,7 @@ class Bridge:
                 raise ValueError('A manual launch is already in progress. Automatic Start cancelled.')
             try:
                 result = self._confirmed_launch('start', ticket['context']['saved']['profile']['attempts'],
-                                                automatic=ticket)
+                                                auto_push=ticket.get('auto_push', False), automatic=ticket)
                 self._automatic_notice = result.get('error') if not result.get('ok') else None
             finally:
                 self._launch_lock.release()

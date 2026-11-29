@@ -50,6 +50,7 @@ class WorkspaceTests(unittest.TestCase):
         return directory
 
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {'AUTOCODING_FINAL_TEST_BACKEND': 'mxc'}))
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.seed = self.root / "seed"
@@ -90,6 +91,11 @@ class WorkspaceTests(unittest.TestCase):
 
     def connect(self):
         return Path(self.manager.connect("Owner/Repo")["path"])
+
+    def native_branch(self, bridge, name, source='refs/remotes/origin/main', *, create=True):
+        refs = bridge.github_branches('owner/repo')['refs']
+        selected = next(item for item in refs if item['ref'] == source)
+        return bridge.select_github_ref('owner/repo', name, source, selected['sha'], create)
 
     def test_coordinator_checkpoint_publish_reconciles_remote_and_retries_identical_sha(self):
         repo = self.connect()
@@ -155,18 +161,27 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.git(repo, "rev-parse", "HEAD"), sha)
         self.assertIn("unfinished.txt", self.git(repo, "diff", "--cached", "--name-only"))
 
-    def test_auto_push_resume_repairs_rejected_second_task_after_first_published(self):
-        from backend_fixtures import run_with_verification as run
+    def test_auto_push_resume_repairs_rejected_second_task_before_final_publication(self):
+        from auto_coding import simple_run as engine
+        from backend_fixtures import approved_plan_fixture
+        def run(plan, repo, logs, **options):
+            with approved_plan_fixture(), patch.object(engine, 'new_workflow_test_mode', return_value=True):
+                return engine.run(plan, repo, logs, controller_tests=True, **options)
         repo = self.connect()
         self.manager.create_branch("owner/repo", "feature/auto")
         plan, logs = self.root / "plan.json", self.root / "logs"
         plan.write_text(json.dumps({"tasks": [
             {"id": "first", "prompt": "Make first file", "test_commands": [["fixture-focused-check"]]},
-            {"id": "second", "prompt": "Make second file", "test_commands": [["fixture-focused-check"]]}]}))
+            {"id": "second", "prompt": "Make second file", "test_commands": [["fixture-focused-check"]]}],
+            'final_verification': {'test_commands': [['fixture-final']], 'minimum_tests': 1, 'timeout_seconds': 30}}))
         config = {"repository": "owner/repo", "branch": "feature/auto"}
         repairing = False
         calls = []
         def fake(argv, cwd, timeout, *, prompt=None):
+            if argv in (['fixture-final'], ['fixture-focused-check']):
+                if argv == ['fixture-final']:
+                    self.assertFalse(any('push' in cmd for cmd in self.calls))
+                return engine._CallResult(0, 'Ran 1 test in 0.001s\n\nOK\n', False, True, True)
             second = "Make second file" in prompt
             reviewing = "--output-schema" in argv
             calls.append((second, reviewing))
@@ -182,9 +197,8 @@ class WorkspaceTests(unittest.TestCase):
                     self.assertIn("second.txt", self.git(repo, "diff", "--cached", "--name-only"))
                     self.assertEqual((repo / "second.txt").read_text(), "needs repair")
                     state = json.loads((logs / "state.json").read_text())
-                    self.assertEqual(state["publication"]["outcome"], "published")
-                    self.assertEqual(state["publication"]["commit"], first_sha)
-                    self.assertEqual(self.git(self.remote, "rev-parse", "feature/auto"), first_sha)
+                    self.assertNotIn('publication', state)
+                    self.assertEqual(self.git(self.remote, 'branch', '--list', 'feature/auto'), '')
                 (cwd / ("second.txt" if second else "first.txt")).write_text(
                     "repaired" if repairing else "needs repair")
                 out.write_text("done")
@@ -194,9 +208,9 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(run(plan, repo, logs, attempts=1, auto_push=config, execute=fake), 1)
             before = json.loads((logs / "state.json").read_text())
             self.assertEqual(before["completed"], ["first"])
-            self.assertEqual(before["publication"]["outcome"], "published")
+            self.assertNotIn('publication', before)
             first_sha = before["history"][0]["commit"]
-            self.assertEqual(self.git(self.remote, "rev-parse", "feature/auto"), first_sha)
+            self.assertEqual(self.git(self.remote, 'branch', '--list', 'feature/auto'), '')
             self.assertIn("second.txt", self.git(repo, "diff", "--cached", "--name-only"))
             repairing = True
             calls.clear()
@@ -216,7 +230,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.git(repo, "status", "--porcelain"), "")
         events = [json.loads(line) for line in (logs / "events.jsonl").read_text().splitlines()]
         pushes = [e for e in events if e["event"] == "push_finished"]
-        self.assertEqual([e["metadata"]["commit"] for e in pushes], [first_sha, first_sha, second_sha])
+        self.assertEqual([e["metadata"]["commit"] for e in pushes], [second_sha])
         self.assertTrue(all(e["outcome"] == "success" and e["timestamp_utc"]
                             and e["metadata"]["remote"] == "confirmed" for e in pushes))
 
@@ -279,7 +293,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(pushes, [["git", "-c", "core.hooksPath=" + os.devnull,
                                   "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",
                                   "-c", "remote.origin.mirror=false", "-c", "push.gpgSign=false",
-                                  "push", "origin", "HEAD:refs/heads/feature/publish"]])
+                                  "push", "origin", next(iter(approved)) + ":refs/heads/feature/publish"]])
         self.assertEqual(self.git(self.remote, "for-each-ref", "refs/tags/"), "")
         self.assertEqual(self.git(self.remote, "rev-parse", "main"), self.git(self.seed, "rev-parse", "main"))
         self.assert_error("approval", lambda: self.manager.push_eligibility("owner/repo", approved))
@@ -420,9 +434,11 @@ class WorkspaceTests(unittest.TestCase):
         controller = DesktopController(self.manager.runs_dir)
         self.manager.active_check = controller.checkout_busy
         controller._workspace_manager = lambda: self.manager
-        bridge = Bridge(controller=controller, dialogs=Mock())
+        dialogs = Mock()
+        dialogs.confirm.return_value = True
+        bridge = Bridge(controller=controller, dialogs=dialogs)
         self.assertTrue(bridge.connect_github("owner/repo")["ok"])
-        self.assertTrue(bridge.create_github_branch("owner/repo", "feature/checkpoint")["ok"])
+        self.assertTrue(self.native_branch(bridge, 'feature/checkpoint')['ok'])
         approved = self.checkpoint(controller.repo)
         logs = controller.runs_dir / "run-fixture"
         logs.mkdir(parents=True)
@@ -436,7 +452,10 @@ class WorkspaceTests(unittest.TestCase):
         recovered._workspace_manager = lambda: self.manager
         self.assertTrue(recovered.reopen(logs)["ok"])
         self.assertEqual(recovered.repository, "owner/repo")
-        self.assertTrue(bridge.push_approved_commits()["published"])
+        # Historical approval records remain discoverable, but cannot bypass
+        # the native run authorization and full final receipt through the bridge.
+        self.assertFalse(bridge.push_approved_commits()['ok'])
+        self.assertTrue(self.manager.push_approved('owner/repo', approved)['published'])
         self.assertFalse(bridge.job_status()["push"]["eligible"])
         legacy = self.root / "old-logs"
         legacy.mkdir()
@@ -453,12 +472,15 @@ class WorkspaceTests(unittest.TestCase):
         self.manager.active_check = controller.checkout_busy
         controller._workspace_manager = lambda: self.manager
         dialogs = Mock()
+        dialogs.confirm.return_value = True
         bridge = Bridge(controller=controller, dialogs=dialogs)
         self.assertFalse(bridge.github_repositories()["available"])
         with patch("auto_coding.desktop_control.Popen", side_effect=FakeProcess) as popen:
             self.assertTrue(bridge.connect_github("https://github.com/Owner/Repo.git")["ok"])
-            self.assertTrue(bridge.checkout_github_branch("owner/repo", "feature/existing")["ok"])
-            self.assertTrue(bridge.create_github_branch("owner/repo", "feature/desktop")["ok"])
+            self.assertTrue(self.native_branch(bridge, 'feature/existing', 'refs/remotes/origin/feature/existing', create=False)['ok'])
+            self.assertTrue(self.native_branch(bridge, 'feature/desktop')['ok'])
+            self.assertTrue(self.native_branch(bridge, 'feature/desktop', 'refs/heads/feature/desktop', create=False)['ok'])
+            dialogs.confirm.reset_mock()
             self.assertFalse(bridge.checkout_github_branch("other/repo", "feature/existing")["ok"])
             repo = controller.repo
             (repo / "dirty").write_text("dirty")
@@ -533,9 +555,9 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(status["github"]["remote"], ["origin/HEAD", "origin/master"])
             self.assertFalse(status["start_ready"])
             rejected = bridge.create_github_branch("owner/repo", "feature/master-base", "master", False)
-            self.assertEqual(rejected["code"], "confirmation")
+            self.assertFalse(rejected['ok'])
             self.assertEqual(self.git(controller.repo, "branch", "--show-current"), "master")
-            self.assertTrue(bridge.create_github_branch("owner/repo", "feature/master-base", "master", True)["ok"])
+            self.assertTrue(self.native_branch(bridge, 'feature/master-base', 'refs/remotes/origin/master')['ok'])
             self.assertEqual(self.git(controller.repo, "rev-parse", "HEAD"), self.git(self.remote, "rev-parse", "master"))
             plan = self.json_plan("master-plan.json")
             self.assertTrue(bridge.select_plan(str(plan))["ok"])
@@ -985,12 +1007,15 @@ class WorkspaceTests(unittest.TestCase):
         self.manager.create_branch("owner/repo", "feature/new")
 
     def test_controller_bridge_and_legacy_logs(self):
+        from unittest.mock import Mock
         controller = DesktopController(self.manager.runs_dir)
         self.manager.active_check = controller.checkout_busy
-        bridge = Bridge(controller=controller)
+        dialogs = Mock()
+        dialogs.confirm.return_value = True
+        bridge = Bridge(controller=controller, dialogs=dialogs)
         with patch.object(controller, "_workspace_manager", return_value=self.manager):
             self.assertTrue(bridge.connect_github("owner/repo")["ok"])
-            self.assertTrue(bridge.create_github_branch("owner/repo", "feature/new")["ok"])
+            self.assertTrue(self.native_branch(bridge, 'feature/new')['ok'])
             self.assertTrue(bridge.github_branches("owner/repo")["ok"])
         legacy = self.root / "legacy"
         legacy.mkdir()

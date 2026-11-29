@@ -220,21 +220,23 @@ def checkout_lock(path):
 
 
 class GitHubWorkspaceManager:
-    def __init__(self, config_dir=None, *, active_check=None, run_command=None):
+    def __init__(self, config_dir=None, *, active_check=None, run_command=None, local_path=None):
         self.root = storage_root(config_dir)
         self.workspaces = self.root / "workspaces"
         self.runs_dir = self.root / "runs"
         self.active_check = active_check
         self.run_command = run_command or bounded_run
+        self.local_path = Path(local_path).resolve() if local_path is not None else None
 
-    def _command(self, argv, cwd=None, allowed=(0,), *, preserve=False):
+    def _command(self, argv, cwd=None, allowed=(0,), *, preserve=False, input_text=None):
         env = os.environ.copy()
         env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
         try:
             # Git emits UTF-8 paths and refs even on Windows ACP locales.
+            options = {'input': input_text} if input_text is not None else {}
             result = self.run_command(argv, cwd=cwd, capture_output=True, text=True,
                                       encoding="utf-8", errors="surrogateescape" if argv[0] == "git" else "replace",
-                                      shell=False, timeout=120, env=env)
+                                      shell=False, timeout=120, env=env, **options)
         except FileNotFoundError:
             raise WorkspaceError("unavailable", "Required command is unavailable.") from None
         except subprocess.TimeoutExpired as exc:
@@ -277,6 +279,8 @@ class GitHubWorkspaceManager:
 
     def _paths(self, value):
         identity, url = normalize_repository(value)
+        if self.local_path is not None:
+            return identity, url, self.local_path, None, execution_lock(self.local_path)
         key = hashlib.sha256(identity.encode()).hexdigest()
         self.workspaces.mkdir(parents=True, exist_ok=True)
         path = self.workspaces / key
@@ -293,7 +297,11 @@ class GitHubWorkspaceManager:
 
     def _verify(self, identity, repo, metadata):
         try:
-            self._verify_metadata(identity, metadata)
+            from auto_coding.batch_storage import SOURCE
+            if repo.resolve() == SOURCE.resolve():
+                raise ValueError()
+            if metadata is not None:
+                self._verify_metadata(identity, metadata)
             if (repo / ".git").is_symlink() or not (repo / ".git").is_dir():
                 raise ValueError()
             if Path(self._git(repo, "rev-parse", "--show-toplevel")).resolve() != repo.resolve():
@@ -343,7 +351,7 @@ class GitHubWorkspaceManager:
         identity, _, repo, metadata, lock = self._paths(repository)
         with checkout_lock(lock):
             self._verify(identity, repo, metadata)
-            return {**self._status(repo),
+            return {**self._status(repo), "refs": self._exact_refs(repo),
                     "local": self._git(repo, "for-each-ref", "--format=%(refname:strip=2)", "refs/heads/").splitlines(),
                     "remote": self._git(repo, "for-each-ref", "--format=%(refname:strip=2)", "refs/remotes/origin/").splitlines()}
 
@@ -356,7 +364,7 @@ class GitHubWorkspaceManager:
             return self._status(repo)
 
     def _idle(self, repo):
-        if managed_lock(repo, ".job.lock").exists():
+        if execution_lock(repo, ".job.lock").exists():
             raise WorkspaceError("active_job", "An Auto-Coding runner is active or uncertain for this checkout.")
         if self.active_check is not None and self.active_check(repo) is not False:
             raise WorkspaceError("active_job", "An Auto-Coding job is active or uncertain for this checkout.")
@@ -366,8 +374,83 @@ class GitHubWorkspaceManager:
                 raise WorkspaceError("active_job", "An Auto-Coding job is active or uncertain for this checkout.")
         self._publication_tree(repo)
 
+    def _exact_refs(self, repo):
+        raw = self._git(repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)",
+                        "refs/heads/", "refs/remotes/origin/")
+        result = []
+        for line in raw.splitlines():
+            fields = line.split()
+            if len(fields) == 2 and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", fields[1]):
+                # Tags, symbolic remote HEAD and abbreviated names are never selections.
+                result.append({"ref": fields[0], "sha": fields[1]})
+        return result
+
+    def select_ref(self, repository, name, source_ref, source_sha, *, create=True, confirm=None):
+        """Confirm a literal ref under the checkout gate, then revalidate before switching.
+
+        Only the native bridge supplies the callable. Browser confirmation flags
+        are deliberately not part of this API. No network operation chooses a base.
+        """
+        identity, _, repo, metadata, lock = self._paths(repository)
+        with checkout_lock(lock):
+            self._verify(identity, repo, metadata)
+            self._idle(repo)
+            self._branch(repo, name)
+            selected = {"ref": source_ref, "sha": source_sha}
+            if selected not in self._exact_refs(repo):
+                raise WorkspaceError("stale_ref", "Choose an available fully qualified ref and its exact current commit.")
+            self._git(repo, "cat-file", "-e", source_sha + "^{commit}")
+            refs = self._exact_refs(repo)
+            destination = "refs/heads/" + name
+            remote_selection = (not create and source_ref == 'refs/remotes/origin/' + name
+                                and not any(item['ref'] == destination for item in refs))
+            if create or remote_selection:
+                # Windows ref files and directory prefixes collide case-insensitively.
+                target = name.casefold()
+                for item in refs:
+                    if remote_selection and item['ref'] == source_ref:
+                        continue
+                    existing = item["ref"].split("/", 2)[2]
+                    if item["ref"].startswith("refs/remotes/origin/"):
+                        existing = item["ref"][len("refs/remotes/origin/"):]
+                    existing = existing.casefold()
+                    if target == existing or target.startswith(existing + "/") or existing.startswith(target + "/"):
+                        raise WorkspaceError("branch_exists", "Branch name collides with an existing local or remote branch.")
+            elif source_ref != destination and not remote_selection:
+                raise WorkspaceError("ambiguous_ref", "Select the exact local destination ref for an existing branch.")
+            before = {"head": self._git(repo, "rev-parse", "HEAD"), **self._status(repo)}
+            choice = {"repository": identity, "path": str(repo), "source_ref": source_ref,
+                      "base_sha": source_sha, "branch": name, "destination": destination,
+                      "create": create}
+            if not callable(confirm):
+                raise WorkspaceError("confirmation", "A trusted native confirmation is required.")
+            if confirm(dict(choice)) is not True:
+                return {"cancelled": True}
+            self._verify(identity, repo, metadata)
+            self._idle(repo)
+            if (selected not in self._exact_refs(repo)
+                    or before != {"head": self._git(repo, "rev-parse", "HEAD"), **self._status(repo)}
+                    or refs != self._exact_refs(repo)):
+                raise WorkspaceError("stale_ref", "Refs or checkout changed during confirmation; select and confirm again.")
+            self._branch(repo, name)
+            if create or remote_selection:
+                # Verify source and create destination in one Git transaction.
+                # An intervening source change or destination creation fails
+                # without overwriting any ref, including Windows collisions.
+                self._command(['git', '-c', 'core.hooksPath=' + os.devnull, 'update-ref', '--stdin', '-z'], repo,
+                    input_text=f'start\0verify {source_ref}\0{source_sha}\0create {destination}\0{source_sha}\0prepare\0commit\0')
+                self._git(repo, 'switch', '--no-guess', name)
+            else:
+                self._git(repo, "switch", "--no-guess", name)
+            if self._git(repo, "rev-parse", "HEAD") != source_sha:
+                raise WorkspaceError("stale_ref", "Selected commit changed; launch is blocked.")
+            if selected not in self._exact_refs(repo):
+                raise WorkspaceError('stale_ref', 'Source ref changed while switching; selection was not saved.')
+            return {**self._status(repo), "selection": choice}
+
     def _publication_tree(self, repo):
         assert_test_process_safe(repo)
+        assert_process_safe(repo)
         if not self._status(repo)["clean"]:
             raise WorkspaceError("dirty", "Commit or discard uncommitted changes before changing branches or publishing.")
         for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START", "index.lock", "HEAD.lock"):
@@ -392,6 +475,13 @@ class GitHubWorkspaceManager:
         except ValueError as exc:
             raise WorkspaceError("invalid_branch", str(exc)) from exc
         self._git(repo, "check-ref-format", "refs/heads/" + name)
+        if any(re.fullmatch(r'(?i)(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?', part)
+               or part.endswith(('.', ' ')) or any(c in part for c in '<>:"\\|?*') for part in name.split('/')):
+            raise WorkspaceError('invalid_branch', 'Branch name is not safe for a Windows checkout.')
+        default = self._command(['git', 'symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'],
+                                repo, allowed=(0, 1))
+        if default.casefold() == ('refs/remotes/origin/' + name).casefold():
+            raise WorkspaceError('invalid_branch', 'The remote default branch is protected as a destination.')
 
     def create_branch(self, repository, name, *, base="main", confirmed_base=False):
         identity, _, repo, metadata, lock = self._paths(repository)
@@ -440,7 +530,7 @@ class GitHubWorkspaceManager:
             return {"available": False, "repositories": [], "message": "Enter OWNER/REPO manually; Git authentication remains available."}
 
     def _push_check(self, identity, repo, approved, *, runner_owned=False, allow_published=False,
-                    reconcile_only=False):
+                    reconcile_only=False, starting_head=None):
         if not runner_owned:
             self._idle(repo)
         elif not reconcile_only:
@@ -452,7 +542,9 @@ class GitHubWorkspaceManager:
             raise WorkspaceError("origin_mismatch", "Push origin does not match the selected GitHub repository.")
         refs = self._git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/").splitlines()
         target = "refs/remotes/origin/" + branch
-        if target not in refs:
+        if starting_head:
+            target = starting_head
+        elif target not in refs:
             target = next((ref for ref in ("refs/remotes/origin/main", "refs/remotes/origin/master") if ref in refs), None)
             if target is None:
                 raise WorkspaceError("approval", "No reviewed remote base is available. Fetch the repository before publishing.")
@@ -488,7 +580,91 @@ class GitHubWorkspaceManager:
                 raise WorkspaceError("approval", "Checkpoint bytes differ from the approved patch; inspect before publishing.")
         return {"eligible": True, "branch": branch, "commits": len(commits), "reason": "Approved local checkpoints can be published. Remote state is rechecked on push."}
 
-    def publish_checkpoint(self, repo, identity, branch, sha, approved):
+    def remote_head(self, repo, branch):
+        self._branch(repo, branch)
+        default = self._git(repo, 'ls-remote', '--symref', 'origin', 'HEAD')
+        defaults = [line.split()[1] for line in default.splitlines() if line.startswith('ref: ')]
+        if len(defaults) != 1:
+            raise WorkspaceError('unconfirmed', 'Remote default branch could not be verified; publication blocked.')
+        if defaults[0].casefold() == ('refs/heads/' + branch).casefold():
+            raise WorkspaceError('invalid_branch', 'Remote default branch is protected as a publication destination.')
+        raw = self._git(repo, 'ls-remote', '--heads', 'origin', 'refs/heads/' + branch)
+        if not raw:
+            return None
+        fields = raw.split()
+        if (len(fields) != 2 or fields[1] != 'refs/heads/' + branch
+                or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', fields[0])):
+            raise WorkspaceError('unconfirmed', 'Remote ref response is ambiguous; publication blocked.')
+        return fields[0]
+
+    def _inspect_outgoing(self, repo, sha, remote_sha):
+        """Inspect complete outgoing history and objects, including deleted content.
+
+        Known credential signatures are conservative detection, not a promise
+        that arbitrary secrets can be identified. Missing objects fail closed.
+        """
+        from auto_coding.simple_run import is_generated_path
+        from auto_coding.batch_storage import FOLDERS
+        from auto_coding.diagnostic_export import STANDARD, ATTEMPT, RECEIPTS, RESULT, SANDBOX
+        evidence_names = set(STANDARD) | set(RECEIPTS) | {
+            'batch.json', 'desktop-settings.json', 'batch-settings.json', 'model-preferences.json',
+            'workspace-selection.json', 'publication-authorization.json'}
+        evidence_dirs = {name.casefold() for name in FOLDERS}
+        def prohibited(name):
+            parts = name.replace('\\', '/').casefold().split('/')
+            filename = parts[-1]
+            return (is_sensitive_path(name) or is_generated_path(name)
+                    or any(part in evidence_dirs or SANDBOX.fullmatch(part) for part in parts)
+                    or filename in evidence_names or ATTEMPT.fullmatch(filename) or RESULT.fullmatch(filename)
+                    or filename.endswith(('.log', '.jsonl'))
+                    or (filename.endswith('.zip') and 'diagnostic' in filename)
+                    or re.fullmatch(r'plan_[0-9a-f]{32}_[0-9a-f]{64}.*', filename))
+        grafts = Path(self._git(repo, 'rev-parse', '--git-path', 'info/grafts'))
+        if not grafts.is_absolute():
+            grafts = repo / grafts
+        if (self._git(repo, 'rev-parse', '--is-shallow-repository') != 'false'
+                or self._git(repo, 'for-each-ref', '--format=%(refname)', 'refs/replace/')
+                or grafts.exists() or os.environ.get('GIT_REPLACE_REF_BASE')):
+            raise WorkspaceError('history', 'Shallow or replaced history is ambiguous; publication blocked.')
+        raw = self._git(repo, 'ls-remote', '--heads', 'origin')
+        exclusions = []
+        for line in raw.splitlines():
+            fields = line.split()
+            if (len(fields) != 2 or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', fields[0])
+                    or not fields[1].startswith('refs/heads/')):
+                raise WorkspaceError('history', 'Remote history is ambiguous; inspect before publication.')
+            self._git(repo, 'cat-file', '-e', fields[0] + '^{commit}')
+            exclusions.append('^' + fields[0])
+        if remote_sha and '^' + remote_sha not in exclusions:
+            raise WorkspaceError('remote_race', 'Remote changed while checking outgoing history.')
+        commits = self._git(repo, 'rev-list', '--reverse', sha, *exclusions).splitlines()
+        secret = re.compile(r'(?i)(?:\bgh[pousr]_[\w]+|\bgithub_pat_[\w]+'
+                            r'|\bsk-[\w-]+|\bAKIA[A-Z0-9]{16}\b'
+                            r'|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
+                            r'|https?://[^/\s@]+@|\bBearer\s+[^\s\"\x27]+'
+                            r'|(?:password|api[_-]?key|access[_-]?token|secret)\s*[=:]\s*[\"\x27]?[^\s\"\x27]{8,})')
+        for commit in commits:
+            parents = self._git(repo, 'rev-list', '--parents', '-n', '1', commit).split()
+            if len(parents) > 2:
+                raise WorkspaceError('history', 'Outgoing merge history requires inspection; automatic publication blocked.')
+            try:
+                names = changed_paths(self._git(repo, 'diff-tree', '--root', '--no-commit-id', '-r',
+                                                *CHANGE_PATH_OPTIONS, commit))
+            except ValueError:
+                raise WorkspaceError('history', 'Outgoing history paths are incomplete.') from None
+            if any(prohibited(name) for name in names):
+                raise WorkspaceError('sensitive', 'Outgoing history contains prohibited evidence or sensitive paths; inspect locally.')
+        objects = self._git(repo, 'rev-list', '--objects', '--no-object-names', sha, *exclusions).splitlines()
+        for oid in objects:
+            if not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', oid):
+                raise WorkspaceError('history', 'Outgoing object enumeration is ambiguous.')
+            kind = self._git(repo, 'cat-file', '-t', oid)
+            if kind in {'blob', 'commit'}:
+                body = self._command(['git', 'cat-file', kind, oid], repo, preserve=True)
+                if secret.search(body):
+                    raise WorkspaceError('sensitive', 'Known credential signature in outgoing history; inspect locally.')
+
+    def publish_checkpoint(self, repo, identity, branch, sha, approved, *, authorization=None, reconcile_only=False):
         """Synchronous publication by the coordinator owning the checkout job gate."""
         assert_test_process_safe(repo)
         assert_process_safe(repo)
@@ -500,21 +676,49 @@ class GitHubWorkspaceManager:
                      ("remote", "get-url", "--push", "--all", "origin")):
             if normalize_repository(self._git(repo, *args))[0] != identity:
                 raise WorkspaceError("origin_mismatch", "Origin differs from the selected repository.")
-        self._git(repo, "fetch", "--prune", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*")
-        remote = self._git(repo, "ls-remote", "--heads", "origin", "refs/heads/" + branch)
+        if authorization:
+            if (authorization.get('repository') != identity or authorization.get('branch') != branch
+                    or authorization.get('path') != str(Path(repo).resolve())):
+                raise WorkspaceError('authorization', 'Publication differs from native run authorization.')
+            remote_sha = self.remote_head(repo, branch)
+            if remote_sha not in (authorization.get('expected_remote'), sha):
+                raise WorkspaceError('remote_race', 'Destination changed since authorization; local commits preserved.')
+            self._publication_tree(repo)
+            if remote_sha and remote_sha != sha:
+                self._git(repo, 'merge-base', '--is-ancestor', remote_sha, sha)
+            self._git(repo, 'merge-base', '--is-ancestor', authorization['starting_head'], sha)
+            self._git(repo, 'merge-base', '--is-ancestor', authorization['base_sha'], authorization['starting_head'])
+            self._inspect_outgoing(repo, sha, remote_sha)
+        else:
+            self._git(repo, "fetch", "--prune", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*")
+            remote_sha = self.remote_head(repo, branch)
+            self._inspect_outgoing(repo, sha, remote_sha)
         # A later unfinished task may have legitimate staged/unstaged changes.
         # Observing an already published checkpoint must preserve those changes;
         # approval/origin/lineage checks still apply, and any actual push below
         # requires the normal clean-tree and Git-operation validation.
         self._push_check(identity, repo, approved, runner_owned=True, allow_published=True,
-                         reconcile_only=remote.split()[:1] == [sha])
-        if remote.split()[:1] != [sha]:
+                         reconcile_only=remote_sha == sha,
+                         starting_head=authorization.get('starting_head') if authorization else None)
+        if remote_sha != sha:
+            if reconcile_only:
+                raise WorkspaceError('retry_limit', 'Publication push retry limit reached; local commits preserved.')
+            # Repeat the clean HEAD, identity and destination checks immediately
+            # before the one literal refspec. Git also enforces fast-forward at
+            # the server; force options are never used.
+            self._publication_tree(repo)
+            if self._git(repo, 'rev-parse', 'HEAD') != sha or self._status(repo)['branch'] != branch:
+                raise WorkspaceError('checkpoint', 'Checkout changed before publication.')
+            if normalize_repository(self._git(repo, 'remote', 'get-url', '--push', '--all', 'origin'))[0] != identity:
+                raise WorkspaceError('origin_mismatch', 'Push identity changed before publication.')
+            if self.remote_head(repo, branch) != remote_sha:
+                raise WorkspaceError('remote_race', 'Remote changed before publication; local commits preserved.')
             self._git(repo, "-c", "core.hooksPath=" + os.devnull,
                       "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",
                       "-c", "remote.origin.mirror=false", "-c", "push.gpgSign=false",
                       "push", "origin", sha + ":refs/heads/" + branch)
-            remote = self._git(repo, "ls-remote", "--heads", "origin", "refs/heads/" + branch)
-        if remote.split()[:1] != [sha]:
+            remote_sha = self.remote_head(repo, branch)
+        if remote_sha != sha:
             raise WorkspaceError("unconfirmed", "Remote checkpoint could not be confirmed. Retry Push.")
 
     def push_eligibility(self, repository, approved):
@@ -527,11 +731,7 @@ class GitHubWorkspaceManager:
         identity, _, repo, metadata, lock = self._paths(repository)
         with checkout_lock(lock):
             self._verify(identity, repo, metadata)
-            self._push_check(identity, repo, approved)
-            self._git(repo, "fetch", "--prune", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*")
             check = self._push_check(identity, repo, approved)
-            self._git(repo, "-c", "core.hooksPath=" + os.devnull,
-                      "-c", "push.followTags=false", "-c", "push.recurseSubmodules=no",
-                      "-c", "remote.origin.mirror=false", "-c", "push.gpgSign=false",
-                      "push", "origin", "HEAD:refs/heads/" + check["branch"])
+            sha = self._git(repo, 'rev-parse', 'HEAD')
+            self.publish_checkpoint(repo, identity, check['branch'], sha, approved)
             return {"published": True, "branch": check["branch"], "message": "Approved checkpoints published to the feature branch. No merge to main."}

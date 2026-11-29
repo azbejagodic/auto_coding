@@ -32,6 +32,10 @@ class FakeController:
     def preflight(self):
         return {"branch": "feature/test", "clean": True, "errors": []}
 
+    def publication_choice(self):
+        return {'repository': 'owner/repo', 'branch': 'feature/test', 'starting_head': 'a' * 40,
+                'source_ref': 'refs/heads/feature/test', 'base_sha': 'a' * 40, 'final_only': True}
+
     def select_repo(self, path):
         self.repo = Path(path)
         return {"ok": True, "path": path, "error": None}
@@ -209,6 +213,7 @@ class DesktopBridgeTests(unittest.TestCase):
         self.controller.start_audit.assert_called_once()
 
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {'AUTOCODING_FINAL_TEST_BACKEND': 'mxc'}))
         self.enterContext(patch('auto_coding.desktop_control.load_catalog', return_value=catalog_fixture()))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -309,8 +314,9 @@ class DesktopBridgeTests(unittest.TestCase):
         self.dialogs.confirm.return_value = False
         self.assertTrue(self.bridge.start(auto_push=True)["cancelled"])
         self.controller.start.assert_not_called()
-        self.assertIn("Automatically push approved tasks: ENABLED", self.dialogs.confirm.call_args.args[0])
-        self.assertIn("origin/feature/test", self.dialogs.confirm.call_args.args[0])
+        self.assertIn("Publish only after final full Sandbox success", self.dialogs.confirm.call_args.args[0])
+        self.assertIn("refs/heads/feature/test", self.dialogs.confirm.call_args.args[0])
+        self.assertIn('a' * 40, self.dialogs.confirm.call_args.args[0])
         self.dialogs.confirm.return_value = True
         self.assertTrue(self.bridge.start(auto_push=True)["ok"])
         self.controller.start.assert_called_once_with(attempts=3, auto_push=True)
@@ -363,7 +369,7 @@ class DesktopBridgeTests(unittest.TestCase):
                          {"select_repo", "select_plan", "open_run", "selected_paths",
                           "start_correcting_audit", "accept_corrected_plan", "job_status", "download_audit", "download_logs", "start", "start_audit", "resume", "stop_after_task", "snapshot", "evidence",
                           "connect_github", "github_repositories", "github_branches",
-                          "create_github_branch", "checkout_github_branch", "fetch_github", "push_approved_commits",
+                          "create_github_branch", "checkout_github_branch", "fetch_github", "push_approved_commits", "select_github_ref", "use_local_github",
                           "refresh_models", "apply_configuration", "discover_models", "save_model_preferences", "choose_batch_parent",
                           "choose_batch", "create_batch", "save_batch"})
 

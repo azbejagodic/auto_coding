@@ -127,6 +127,27 @@ class RunLauncherTests(unittest.TestCase):
                         self.assertEqual(argv[argv.index("--auto-push-branch") + 1], "feature/original")
                     self.assertEqual(argv[-1], str(self.plan))
 
+    def test_native_publication_authorization_is_created_once_and_never_replaced_on_resume(self):
+        config = {'repository': 'owner/repo', 'branch': 'feature/original', 'final_only': True,
+                  'starting_head': 'a' * 40, 'path': str(self.repo), 'launch_id': self.logs.name}
+        result = self.launch(publication=config, reserve=lambda repo: None)
+        self.assertTrue(result['ok'])
+        path = self.logs / 'publication-authorization.json'
+        original = path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.launch(publication=config, reserve=lambda repo: None)
+        with self.assertRaises(ValueError):
+            self.launch(resume=True, publication=dict(config, branch='feature/other'), reserve=lambda repo: None)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.spawn.call_count, 1)
+        self.assertTrue(self.launch(resume=True, publication=config, reserve=lambda repo: None)['ok'])
+        self.assertEqual(path.read_bytes(), original)
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.launch(resume=True, publication=config, reserve=lambda repo: None)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.spawn.call_count, 2)
+
     def test_unmanaged_launch_cannot_inherit_another_jobs_reservation(self):
         repo = self.root / "plain-repo"
         repo.mkdir()

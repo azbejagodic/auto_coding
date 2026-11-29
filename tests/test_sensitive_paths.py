@@ -97,6 +97,7 @@ class FakeExecutor:
 
 class SensitiveChangeTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {'AUTOCODING_FINAL_TEST_BACKEND': 'mxc'}))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
