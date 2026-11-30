@@ -302,17 +302,21 @@ class SandboxCorrectionTests(unittest.TestCase):
     def test_publication_is_deferred_until_fresh_final_pass(self):
         checks = []
         original = runner.publish_approved
-        def publish(repo, state, path, events):
+        def publish(repo, state, path, events, *, require_receipt=False):
             if repair.enabled(state):
-                checks.append(runner.final_evidence_valid(repo, self.logs, state))
-            return original(repo, state, path, events)
+                checks.append((require_receipt, runner.final_evidence_valid(repo, self.logs, state)))
+            return original(repo, state, path, events, require_receipt=require_receipt)
         with patch.object(runner, 'publish_approved', side_effect=publish), \
                 patch.object(runner, 'GitHubWorkspaceManager') as manager:
             self.assertEqual(self.run_fake(auto_push={'repository': 'fixture/authorized',
                                                       'branch': 'feature/verification'}), 0)
             self.assertEqual(manager.return_value.publish_checkpoint.call_count, 1)
-        self.assertIn(False, checks)
-        self.assertTrue(checks[-1])
+            self.assertEqual(manager.return_value.publish_checkpoint.call_args.args[3],
+                             self.git('rev-parse', 'HEAD'))
+        self.assertIn(False, [evidence for _, evidence in checks])
+        self.assertTrue(checks[-1][1])
+        self.assertEqual(checks[0], (False, False))
+        self.assertEqual(checks[-1], (True, True))
         state = self.state()
         controller = object.__new__(DesktopController)
         controller.repo, controller.logs = self.repo, self.logs
@@ -330,6 +334,11 @@ class SandboxCorrectionTests(unittest.TestCase):
             state['final_verification_result'] = None
             self.assertTrue(original(self.repo, state, self.logs / 'state.json', events))
             manager.assert_not_called()
+            with self.assertRaisesRegex(runner.PilotError,
+                                        'Publication receipt or final HEAD changed; publication blocked'):
+                original(self.repo, state, self.logs / 'state.json', events, require_receipt=True)
+            manager.assert_not_called()
+            manager.return_value.publish_checkpoint.assert_not_called()
             state['final_verification_result'] = saved
             self.assertTrue(original(self.repo, state, self.logs / 'state.json', events))
             self.assertEqual(manager.return_value.publish_checkpoint.call_count, 1)
